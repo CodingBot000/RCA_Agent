@@ -250,6 +250,27 @@ def parser():
     return p
 
 
+def reported_usage(result):
+    usage = result.get("settled_usage")
+    if not usage:
+        return {"usage_status": "UNAVAILABLE"}
+    if result.get("usage_status") == "CONFIRMED":
+        return {
+            "usage_status": "CONFIRMED",
+            "input_tokens": usage["input_tokens"],
+            "output_tokens": usage["output_tokens"],
+            "token_cost_upper_usd": usage["cost_usd"],
+        }
+    if usage["input_tokens"] or usage["output_tokens"]:
+        return {
+            "usage_status": "PARTIAL",
+            "confirmed_input_tokens": usage["input_tokens"],
+            "confirmed_output_tokens": usage["output_tokens"],
+            "confirmed_token_cost_upper_usd": usage["cost_usd"],
+        }
+    return {"usage_status": "UNAVAILABLE"}
+
+
 def main():
     plan_data = None
     args = None
@@ -362,11 +383,7 @@ def main():
                 output["signals_observed"] = result.get("signals_observed", [])
                 for k in ("tool_calls", "iterations"):
                     output[k] = result.get(k)
-                if result.get("usage_status") == "CONFIRMED" and result.get("settled_usage"):
-                    usage = result["settled_usage"]
-                    output["input_tokens"] = usage["input_tokens"]
-                    output["output_tokens"] = usage["output_tokens"]
-                    output["token_cost_upper_usd"] = usage["cost_usd"]
+                output.update(reported_usage(result))
                 print(json.dumps(output, sort_keys=True))
                 if not output["analysis_success"]:
                     raise SystemExit(2)

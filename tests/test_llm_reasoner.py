@@ -145,6 +145,33 @@ def test_fake_provider_graph_e2e(tools):
     assert "records" not in json.dumps(state["model_metadata"])
 
 
+def test_empty_hypothesis_after_finish_does_not_dispatch_identical_investigation(tools):
+    p = FakeProvider(
+        [
+            ProviderResult('{"kind":"finish"}', usage()),
+            ProviderResult('{"hypotheses":[]}', usage()),
+        ],
+        20,
+    )
+    state = run_agent(tools, LLMReasoner(make_broker(p)), Limits(2, 2), ObservationLimits(1, 1000))
+    assert state["failure"] == "no_new_evidence"
+    assert [payload["phase"] for payload in p.payloads] == ["investigate", "hypothesize"]
+    assert state["model_metadata"]["calls"] == 2
+
+
+def test_investigation_with_new_observation_can_reach_provider():
+    p = FakeProvider([ProviderResult('{"kind":"finish"}', usage())] * 2, 20)
+    reasoner = LLMReasoner(make_broker(p))
+    assert reasoner.investigate((), context()) is None
+    obs = Observation(
+        "case", "logs", "call", "evidence", {"service": "api"}, ({"message": "x"},), False
+    )
+    assert reasoner.investigate(({"observation": obs},), context()) is None
+    with pytest.raises(BrokerFailure, match="no_new_evidence"):
+        reasoner.investigate(({"observation": obs},), context())
+    assert len(p.payloads) == 2
+
+
 def test_graph_rejects_limits_above_broker_budget(tools):
     r = LLMReasoner(make_broker(FakeProvider([], 20)))
     state = run_agent(tools, r, Limits(3, 2), ObservationLimits(1, 1000))

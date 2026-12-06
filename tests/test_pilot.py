@@ -54,6 +54,22 @@ def test_settings_binding_matches_json_integer_and_cli_float_timeout():
     assert changed["settings_version"] != parsed["settings_version"]
 
 
+def test_partial_usage_survives_without_presenting_full_totals():
+    settled = {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30, "cost_usd": "0.001"}
+    output = pilot.reported_usage({"usage_status": "UNAVAILABLE", "settled_usage": settled})
+    assert output == {
+        "usage_status": "PARTIAL",
+        "confirmed_input_tokens": 10,
+        "confirmed_output_tokens": 20,
+        "confirmed_token_cost_upper_usd": "0.001",
+    }
+    total = pilot.reported_usage({"usage_status": "CONFIRMED", "settled_usage": settled})
+    assert total["input_tokens"] == 10 and total["usage_status"] == "CONFIRMED"
+    assert pilot.reported_usage({"usage_status": "UNAVAILABLE", "settled_usage": None}) == {
+        "usage_status": "UNAVAILABLE"
+    }
+
+
 @pytest.mark.parametrize(
     "changes",
     [

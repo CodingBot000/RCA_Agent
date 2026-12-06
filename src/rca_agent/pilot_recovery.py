@@ -54,7 +54,7 @@ def original_records(directory):
     return volume, {name: sha(data) for name, data in files.items()}
 
 
-def docker_snapshot():
+def docker_snapshot(retained_volume=None):
     if {"DOCKER_HOST", "DOCKER_CONTEXT"} & os.environ.keys():
         raise Blocked("RECOVERY_DOCKER_CHANGED")
     active = docker("context", "show")
@@ -69,7 +69,9 @@ def docker_snapshot():
             raise Blocked("RECOVERY_DOCKER_CHANGED")
         engine = docker("--context", name, "info", "--format", "{{.ID}}")
         volumes = docker("--context", name, "volume", "ls", "--format", "{{.Name}}").splitlines()
-        if not engine or any(volume.startswith("rca-pilot-journal-") for volume in volumes):
+        journals = {volume for volume in volumes if volume.startswith("rca-pilot-journal-")}
+        expected = {retained_volume} if retained_volume is not None else set()
+        if not engine or journals != expected:
             raise Blocked("RECOVERY_DOCKER_CHANGED")
         contexts[name] = {"endpoint": host, "engine": engine}
     if len({context["engine"] for context in contexts.values()}) != 1:
@@ -150,19 +152,25 @@ def validate_recovery(prepared, *, claimed=False):
     return {**approval, "approval_sha256": sha(raw)}
 
 
-def claim_dispatch(args, controls):
+def claim_dispatch(args, controls, *, follow_up=False):
     """Check the final approval's scope and consume the dispatch gate before deployment."""
     prepared = prepare()
     directory = prepared.root / STORAGE
-    recovery = validate_recovery(prepared, claimed=True)
-    claim = private_read(directory / "recovery-attempt.json")
+    prefix = "follow-up-" if follow_up else "recovery-"
+    if follow_up:
+        from rca_agent.pilot_follow_up import validate_follow_up
+
+        recovery = validate_follow_up(prepared, claimed=True)
+    else:
+        recovery = validate_recovery(prepared, claimed=True)
+    claim = private_read(directory / (prefix + "attempt.json"))
     expected_runtime = {
         **prepared.config["runtime"],
         "journal_volume": recovery["journal_volume"],
-        "private_output": str(directory / "recovery-artifacts"),
+        "private_output": str(directory / (prefix + "artifacts")),
     }
     if (
-        args.approval_file != directory / LIVE_APPROVAL
+        args.approval_file != directory / (prefix + "live-approval.json")
         or args.case_directory.resolve() != prepared.case.resolve()
         or args.provenance_file.resolve()
         != prepared.root / "development-data/pilot-v1/private/provenance.json"
@@ -179,15 +187,17 @@ def claim_dispatch(args, controls):
     ):
         raise Blocked("RECOVERY_EVIDENCE_CHANGED")
     private_create(
-        directory / "recovery-dispatch.json",
+        directory / (prefix + "dispatch.json"),
         {"recovery_id": claim["recovery_id"], "created": time.time()},
     )
-    return recovery["docker"], claim["recovery_id"]
+    parameters = (recovery["docker"], claim["recovery_id"])
+    return (*parameters, recovery["retained_volume"]) if follow_up else parameters
 
 
-def create_journal(volume, expected_docker, recovery_id):
+def create_journal(volume, expected_docker, recovery_id, retained_volume=None):
     """Create only the recorded, absent name and verify this creation owns its label."""
-    if docker_snapshot() != expected_docker:
+    snapshot = docker_snapshot() if retained_volume is None else docker_snapshot(retained_volume)
+    if volume == retained_volume or snapshot != expected_docker:
         raise Blocked("RECOVERY_DOCKER_CHANGED")
     prefix = ("--context", expected_docker["active"])
     docker(
@@ -203,7 +213,9 @@ def create_journal(volume, expected_docker, recovery_id):
     check_journal(volume, expected_docker, recovery_id)
 
 
-def check_journal(volume, expected_docker, recovery_id):
+def check_journal(volume, expected_docker, recovery_id, retained_volume=None):
+    if volume == retained_volume:
+        raise Blocked("RECOVERY_DOCKER_CHANGED")
     active = expected_docker["active"]
     if (
         docker("context", "show") != active

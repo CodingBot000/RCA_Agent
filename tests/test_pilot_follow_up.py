@@ -1,0 +1,160 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from rca_agent import local_pilot as local
+from rca_agent import pilot_follow_up as follow_up
+from rca_agent import pilot_recovery as recovery
+from rca_agent.pilot import parser
+
+
+@pytest.fixture
+def trial(tmp_path, monkeypatch):
+    directory = tmp_path / local.STORAGE
+    local.private_directory(tmp_path / "pilot-private-results")
+    local.private_directory(directory)
+    local.private_directory(directory / "recovery-artifacts")
+    config = json.loads((local.ROOT / "configs/pilot-preflight-v0.8.json").read_text())
+    prepared = SimpleNamespace(
+        root=tmp_path,
+        binding="a" * 64,
+        config=config,
+        case=tmp_path / "cases/case",
+        budget=object(),
+        plan={"estimated_max_model_cost_usd": "0.038"},
+    )
+    old_volume = "rca-pilot-journal-old"
+    values = {
+        "attempt.json": {"runtime": {"journal_volume": old_volume}},
+        "outcome.json": {"status": "FAILED"},
+        "recovery-attempt.json": {
+            "runtime": {"journal_volume": old_volume},
+            "state": "CLAIMED_MANUAL_REVIEW_UNTIL_SETTLED",
+            "recovery_id": "old-id",
+        },
+        "recovery-dispatch.json": {"recovery_id": "old-id"},
+        "recovery-outcome.json": {"status": "ANALYSIS_FAILED", "failure_type": "usage_unavailable"},
+        "recovery-artifacts/failure.json": {
+            "type": "broker_failure",
+            "request": {"payload": {"context": {"case_id": "case"}}},
+            "failure": {
+                "settled_usage": {"input_tokens": 10, "output_tokens": 4, "cost_usd": "0.02"}
+            },
+        },
+    }
+    for name, value in values.items():
+        local.private_create(directory / name, value)
+    journal = [
+        {
+            "state": "COMPLETED",
+            "response_id": f"resp_{index}",
+            "model": config["model"],
+            "usage": json.dumps({"input_tokens": 5, "output_tokens": 2, "cost_usd": "0.01"}),
+        }
+        for index in range(2)
+    ]
+    monkeypatch.setattr(
+        follow_up,
+        "docker_snapshot",
+        lambda retained: {"active": "local"} if retained == old_volume else {},
+    )
+    monkeypatch.setattr(follow_up, "journal_rows", lambda *args: journal)
+    return prepared, directory, old_volume, values, journal
+
+
+@pytest.mark.parametrize("change", ["journal_state", "journal_usage", "case", "binding"])
+def test_follow_up_rejects_changed_evidence(trial, change):
+    prepared, directory, _, _, journal = trial
+    follow_up.record_follow_up(prepared)
+    if change == "journal_state":
+        journal[0]["state"] = "SENT"
+    elif change == "journal_usage":
+        journal[0]["usage"] = json.dumps(
+            {"input_tokens": 7, "output_tokens": 2, "cost_usd": "0.01"}
+        )
+    elif change == "case":
+        prepared.case = prepared.case.with_name("other")
+    else:
+        prepared.binding = "b" * 64
+    with pytest.raises(local.Blocked, match="FOLLOW_UP_EVIDENCE_CHANGED"):
+        follow_up.validate_follow_up(prepared)
+    assert not (directory / "follow-up-attempt.json").exists()
+
+
+def test_follow_up_claims_before_key_and_preserves_prior_attempt(trial, monkeypatch):
+    prepared, directory, old_volume, values, _ = trial
+    follow_up.record_follow_up(prepared)
+    approval = follow_up.validate_follow_up(prepared)
+    assert approval["journal_volume"] != old_volume
+    monkeypatch.setattr(local, "prepare", lambda *_: prepared)
+    monkeypatch.setattr(recovery, "prepare", lambda: prepared)
+    monkeypatch.setattr(local, "require_terminal", lambda: None)
+    monkeypatch.setattr(local, "run_probe", lambda *args, **kwargs: {"status": "PASS"})
+    monkeypatch.setattr(local, "approved_profile", lambda *args, **kwargs: None)
+    monkeypatch.setattr(local, "approval_value", lambda *args: {})
+    monkeypatch.setattr(local, "read_secret", lambda *_: pytest.fail("key read before consent"))
+    monkeypatch.setattr("builtins.input", lambda _: "no")
+    with pytest.raises(local.Blocked, match="FINAL_CONSENT_NOT_GIVEN"):
+        local.run(prepared, follow_up=True)
+    assert not (directory / "follow-up-attempt.json").exists()
+    monkeypatch.setattr("builtins.input", lambda _: local.CONFIRM)
+
+    def key_reader(root):
+        assert (directory / "follow-up-attempt.json").is_file()
+        return bytearray(b"synthetic")
+
+    def invoke(p, live_approval, controls, raw):
+        assert controls["journal_volume"] == approval["journal_volume"]
+        assert controls["private_output"] == str(directory / "follow-up-artifacts")
+        args = parser().parse_args(local.command(p, live_approval, controls, 7)[3:])
+        assert args.follow_up and args.live
+        assert recovery.claim_dispatch(args, controls, follow_up=True)[2] == old_volume
+        with pytest.raises(FileExistsError):
+            recovery.claim_dispatch(args, controls, follow_up=True)
+        return {"status": "ANALYSIS_SUCCEEDED"}
+
+    monkeypatch.setattr(local, "read_secret", key_reader)
+    monkeypatch.setattr(local, "invoke", invoke)
+    assert local.run(prepared, follow_up=True) == {"status": "ANALYSIS_SUCCEEDED"}
+    with pytest.raises(local.Blocked, match="FOLLOW_UP_ALREADY_CLAIMED"):
+        local.run(prepared, follow_up=True)
+    with pytest.raises(local.Blocked, match="FOLLOW_UP_ALREADY_CLAIMED"):
+        follow_up.record_follow_up(prepared)
+    for name, initial in values.items():
+        assert local.private_read(directory / name) == initial
+
+
+def test_follow_up_does_not_create_or_adopt_retained_volume(trial, monkeypatch):
+    _, _, old_volume, _, _ = trial
+    monkeypatch.setattr(recovery, "docker_snapshot", lambda retained: {"active": "local"})
+    monkeypatch.setattr(recovery, "docker", lambda *args: pytest.fail("retained journal mutated"))
+    with pytest.raises(local.Blocked, match="RECOVERY_DOCKER_CHANGED"):
+        recovery.create_journal(old_volume, {"active": "local"}, "new-id", old_volume)
+
+
+def test_follow_up_stopped_after_consent_records_a_safe_failure(trial, monkeypatch):
+    prepared, directory, _, _, _ = trial
+    follow_up.record_follow_up(prepared)
+    monkeypatch.setattr(local, "prepare", lambda *_: prepared)
+    monkeypatch.setattr(local, "require_terminal", lambda: None)
+    monkeypatch.setattr(local, "run_probe", lambda *args, **kwargs: {"status": "PASS"})
+    monkeypatch.setattr(local, "approved_profile", lambda *args, **kwargs: None)
+    monkeypatch.setattr(local, "approval_value", lambda *args: {})
+    monkeypatch.setattr("builtins.input", lambda _: local.CONFIRM)
+
+    def failed_key(root):
+        raise local.Blocked("ENV_KEY_INVALID")
+
+    monkeypatch.setattr(local, "read_secret", failed_key)
+    monkeypatch.setattr(local, "invoke", lambda *args: pytest.fail("invalid key forwarded"))
+    with pytest.raises(local.Blocked, match="ENV_KEY_INVALID"):
+        local.run(prepared, follow_up=True)
+    assert local.private_read(directory / "follow-up-outcome.json") == {
+        "status": "FAILED",
+        "failure_type": "MANUAL_REVIEW_REQUIRED",
+        "actual_cost_usd": None,
+        "billing_status": "UNRECONCILED",
+    }
+    assert (directory / "follow-up-attempt.json").exists()
+    assert not (directory / "follow-up-live-approval.json").exists()

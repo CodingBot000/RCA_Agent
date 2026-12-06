@@ -17,8 +17,9 @@ class JournalBlocked(ValueError):
     pass
 
 
-def readonly_summary(path):
-    """Inspect a trusted journal without creating it or converting recovery states."""
+@contextmanager
+def readonly_connection(path):
+    """Open the recorded journal without creating it or converting its states."""
     path = Path(path)
     directory = os.lstat(path.parent)
     if (
@@ -28,7 +29,8 @@ def readonly_summary(path):
     ):
         raise JournalBlocked("unsafe journal directory")
     if not os.path.lexists(path):
-        return {"completed": 0, "manual_review": 0, "sent": 0}
+        yield None
+        return
     info = os.lstat(path)
     if (
         not stat.S_ISREG(info.st_mode)
@@ -39,7 +41,17 @@ def readonly_summary(path):
         raise JournalBlocked("unsafe journal file")
     db = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True, timeout=1)
     try:
-        counts = dict(db.execute("SELECT state,COUNT(*) FROM requests GROUP BY state"))
+        yield db
+    finally:
+        db.close()
+
+
+def readonly_summary(path):
+    """Inspect journal counts without writing to disk."""
+    with readonly_connection(path) as db:
+        counts = (
+            dict(db.execute("SELECT state,COUNT(*) FROM requests GROUP BY state")) if db else {}
+        )
         if set(counts) - {"COMPLETED", "MANUAL_REVIEW", "SENT"}:
             raise JournalBlocked("unknown journal state")
         return {
@@ -47,8 +59,21 @@ def readonly_summary(path):
             "manual_review": counts.get("MANUAL_REVIEW", 0),
             "sent": counts.get("SENT", 0),
         }
-    finally:
-        db.close()
+
+
+def readonly_rows(path):
+    """Metadata rows for a host-side audit, with private identifiers kept off public output."""
+    with readonly_connection(path) as db:
+        if db is None:
+            raise JournalBlocked("journal database missing")
+        db.row_factory = sqlite3.Row
+        return [
+            dict(row)
+            for row in db.execute(
+                "SELECT digest, request_id, state, input_count, max_output, usage, created, "
+                "updated, model, response_id FROM requests ORDER BY created, request_id"
+            )
+        ]
 
 
 def fingerprint(prepared):

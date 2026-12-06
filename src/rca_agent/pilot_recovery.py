@@ -21,10 +21,17 @@ RECORDS = ("attempt.json", "outcome.json")
 APPROVAL = "recovery-approval.json"
 LIVE_APPROVAL = "recovery-live-approval.json"
 USAGE_WINDOW = "2026-11-17 03:00–03:45 KST"
+CLAIM_FILES = ("recovery-attempt.json", "recovery-dispatch.json", LIVE_APPROVAL, "approval.json")
 
 
 def sha(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def versioned_approval_path(prepared):
+    if not re.fullmatch(r"[0-9a-f]{64}", prepared.binding):
+        raise Blocked("RECOVERY_EVIDENCE_CHANGED")
+    return prepared.root / STORAGE / f"recovery-approval-{prepared.binding}.json"
 
 
 def original_records(directory):
@@ -80,13 +87,19 @@ def record_approval(prepared, receipt):
         or receipt["recorded_journal_volume"] != volume
         or receipt["report"]["manual_recovery_plan_eligible"] is not True
         or receipt["report"]["api_http_dispatch_on_bound_codepath"] != "NOT_REACHED"
-        or os.path.lexists(directory / "recovery-attempt.json")
+        or any(os.path.lexists(directory / name) for name in CLAIM_FILES)
     ):
         raise Blocked("RECOVERY_EVIDENCE_CHANGED")
     # Write the complete revalidated receipt alongside the approval for local auditing.
     evidence = json.dumps(receipt, sort_keys=True, allow_nan=False).encode()
+    original_approval = directory / APPROVAL
+    target = (
+        versioned_approval_path(prepared)
+        if os.path.lexists(original_approval)
+        else original_approval
+    )
     private_create(
-        directory / APPROVAL,
+        target,
         {
             "schema": "pilot-recovery-1",
             "approved_by": "workspace user",
@@ -105,18 +118,13 @@ def record_approval(prepared, receipt):
 
 def validate_recovery(prepared, *, claimed=False):
     directory = prepared.root / STORAGE
-    if not claimed and any(
-        os.path.lexists(directory / name)
-        for name in (
-            "recovery-attempt.json",
-            "recovery-dispatch.json",
-            LIVE_APPROVAL,
-            "approval.json",
-        )
-    ):
+    if not claimed and any(os.path.lexists(directory / name) for name in CLAIM_FILES):
         raise Blocked("RECOVERY_ALREADY_CLAIMED")
+    path = versioned_approval_path(prepared)
+    if not os.path.lexists(path):
+        path = directory / APPROVAL
     try:
-        raw = private_bytes(directory / APPROVAL)
+        raw = private_bytes(path)
     except FileNotFoundError:
         raise Blocked("RECOVERY_NOT_APPROVED") from None
     approval = json.loads(raw)

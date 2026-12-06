@@ -456,9 +456,13 @@ def invoke(prepared, approval, controls, raw):
             "TLS_HOSTNAME",
             "TLS_PROTOCOL",
             "REDIRECT_DENIED",
+            "HTTP_401",
+            "HTTP_403",
             "HTTP_429",
             "HTTP_5XX",
             "HTTP_ERROR",
+            "MODEL_NOT_FOUND",
+            "API_QUOTA_EXCEEDED",
             "REFUSAL",
             "USAGE_UNAVAILABLE",
             "TIMEOUT",
@@ -494,6 +498,14 @@ def invoke(prepared, approval, controls, raw):
             proc.stdout.close()
 
 
+def unused_recovery_approval(directory):
+    from rca_agent.pilot_recovery import APPROVAL, CLAIM_FILES
+
+    return os.path.lexists(directory / APPROVAL) and not any(
+        os.path.lexists(directory / name) for name in CLAIM_FILES
+    )
+
+
 def run(prepared, *, recover=False):
     require_terminal()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -508,6 +520,11 @@ def run(prepared, *, recover=False):
 
             recovery = validate_recovery(prepared)
         elif os.path.lexists(attempt) or os.path.lexists(directory / "approval.json"):
+            if unused_recovery_approval(directory):
+                from rca_agent.pilot_recovery import validate_recovery
+
+                validate_recovery(prepared)
+                raise Blocked("RECOVERY_MODE_REQUIRED")
             raise Blocked("EXISTING_ATTEMPT_MANUAL_REVIEW")
         r = prepared.config["runtime"]
         probe = run_probe(
@@ -516,8 +533,12 @@ def run(prepared, *, recover=False):
         if probe["status"] != "PASS":
             raise Blocked("WAN_TLS_BLOCKED")
         print(notice(prepared))
-        if input(CONFIRM + ": ") != CONFIRM:
-            raise Blocked("LIVE_BLOCKED")
+        try:
+            consent = input(CONFIRM + ": ")
+        except EOFError:
+            raise Blocked("FINAL_CONSENT_NOT_GIVEN") from None
+        if consent != CONFIRM:
+            raise Blocked("FINAL_CONSENT_NOT_GIVEN")
         if prepare(prepared.root).binding != prepared.binding:
             raise Blocked("INPUT_CHANGED")
         if recover and validate_recovery(prepared) != recovery:
@@ -586,6 +607,20 @@ def status(root=ROOT):
         raise Blocked("PRIVATE_STORAGE_UNSAFE")
     if not os.path.lexists(directory / "attempt.json"):
         return {"status": "NOT_STARTED", "live": "LIVE_BLOCKED"}
+    if unused_recovery_approval(directory):
+        from rca_agent.pilot_recovery import validate_recovery
+
+        prepared = prepare(root)
+        validate_recovery(prepared)
+        return {
+            "status": "RECOVERY_READY",
+            "live": "AWAITING_TERMINAL_CONSENT",
+            "journal": None,
+            "recovery_attempt_started": False,
+            "model": prepared.config["model"],
+            "billing_status": "UNRECONCILED",
+            "run_option": "--recover",
+        }
     attempt = private_read(directory / "attempt.json")
     volume = attempt["runtime"]["journal_volume"]
     if (
@@ -726,6 +761,8 @@ def main():
             "RECOVERY_ALREADY_CLAIMED",
             "RECOVERY_EVIDENCE_CHANGED",
             "RECOVERY_DOCKER_CHANGED",
+            "RECOVERY_MODE_REQUIRED",
+            "FINAL_CONSENT_NOT_GIVEN",
         }
         reason = (
             str(exc)

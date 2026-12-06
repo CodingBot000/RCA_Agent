@@ -204,6 +204,25 @@ def test_proxy_error_and_count_bodies_cannot_reflect_credentials():
         sanitize_upstream("count", 200, {"input_tokens": 10})
 
 
+@pytest.mark.parametrize(
+    ("status", "code", "expected"),
+    [
+        (401, "invalid_api_key", "HTTP_401"),
+        (403, "permission_denied", "HTTP_403"),
+        (404, "model_not_found", "MODEL_NOT_FOUND"),
+        (404, "route_not_found", "HTTP_ERROR"),
+        (429, "insufficient_quota", "API_QUOTA_EXCEEDED"),
+        (429, "rate_limit_exceeded", "HTTP_429"),
+    ],
+)
+def test_provider_failures_have_fixed_diagnostics_without_echoing_metadata(status, code, expected):
+    from rca_agent.egress_proxy import sanitize_upstream, upstream_error_code
+
+    body = {"error": {"code": code, "message": "synthetic-private-detail"}}
+    assert upstream_error_code(status, body) == expected
+    assert sanitize_upstream("count", status, body) == {"error": {"type": "upstream_http_error"}}
+
+
 @pytest.mark.parametrize("timeout", [20, 0.25])
 def test_explicit_http_timeout_reaches_socket_and_total_deadline(tmp_path, monkeypatch, timeout):
     import socket

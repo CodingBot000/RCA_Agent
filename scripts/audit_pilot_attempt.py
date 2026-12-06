@@ -453,7 +453,16 @@ def main():
             with owner_lock(ROOT / STORAGE):
                 directory = ROOT / STORAGE
                 if os.path.lexists(directory / "recovery-approval.json"):
-                    validate_recovery(prepared)
+                    from rca_agent.local_pilot import Blocked
+
+                    try:
+                        validate_recovery(prepared)
+                    except Blocked as exc:
+                        if str(exc) != "RECOVERY_EVIDENCE_CHANGED":
+                            raise
+                        _, receipt = investigate(use_saved_receipt=True)
+                        record_approval(prepared, receipt)
+                        validate_recovery(prepared)
                 else:
                     _, receipt = investigate(use_saved_receipt=True)
                     record_approval(prepared, receipt)

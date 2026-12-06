@@ -13,7 +13,7 @@ def approved(tmp_path, monkeypatch):
     config = json.loads((local.ROOT / "configs/pilot-preflight-v0.8.json").read_text())
     prepared = SimpleNamespace(
         root=tmp_path,
-        binding="current-binding",
+        binding="a" * 64,
         config=config,
         case=tmp_path / "cases/case",
         budget=object(),
@@ -80,12 +80,55 @@ def test_normal_run_stays_blocked_and_recovery_needs_final_consent(approved, mon
     monkeypatch.setattr(local, "run_probe", lambda *args, **kwargs: {"status": "PASS"})
     monkeypatch.setattr(local, "read_secret", lambda *_: pytest.fail("key read"))
     monkeypatch.setattr("builtins.input", lambda _: "no")
-    with pytest.raises(local.Blocked, match="EXISTING_ATTEMPT"):
+    with pytest.raises(local.Blocked, match="RECOVERY_MODE_REQUIRED"):
         local.run(prepared)
-    with pytest.raises(local.Blocked, match="LIVE_BLOCKED"):
+    with pytest.raises(local.Blocked, match="FINAL_CONSENT_NOT_GIVEN"):
         local.run(prepared, recover=True)
     assert not (directory / "recovery-attempt.json").exists()
     assert {name: local.private_bytes(directory / name) for name in original} == original
+
+
+def test_ready_status_distinguishes_pending_recovery_from_missing_journal(approved, monkeypatch):
+    prepared, directory, _, _, _ = approved
+    monkeypatch.setattr(local, "prepare", lambda root: prepared)
+    monkeypatch.setattr(
+        local.subprocess, "check_output", lambda *args, **kwargs: pytest.fail("journal mounted")
+    )
+    result = local.status(prepared.root)
+    assert result["status"] == "RECOVERY_READY"
+    assert result["run_option"] == "--recover" and result["journal"] is None
+    assert result["recovery_attempt_started"] is False
+    assert not (directory / "recovery-attempt.json").exists()
+
+
+def test_started_recovery_with_missing_journal_stays_blocked(approved, monkeypatch):
+    prepared, directory, _, _, _ = approved
+    local.private_create(directory / "recovery-attempt.json", {})
+
+    def fail_inspect(*args, **kwargs):
+        raise subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(local.subprocess, "check_output", fail_inspect)
+    with pytest.raises(local.Blocked, match="JOURNAL_UNAVAILABLE_MANUAL_REVIEW"):
+        local.status(prepared.root)
+
+
+def test_new_binding_preserves_prior_approval_and_blocks_after_claim(approved):
+    prepared, directory, _, original, _ = approved
+    previous = local.private_bytes(directory / recovery.APPROVAL)
+    evidence = json.loads(previous)["evidence"]
+    prepared.binding = "b" * 64
+    with pytest.raises(local.Blocked, match="RECOVERY_EVIDENCE_CHANGED"):
+        recovery.validate_recovery(prepared)
+    recovery.record_approval(prepared, evidence)
+    assert recovery.validate_recovery(prepared)["pilot_binding"] == "b" * 64
+    assert local.private_bytes(directory / recovery.APPROVAL) == previous
+    assert {name: local.private_bytes(directory / name) for name in original} == original
+    local.private_create(directory / "recovery-attempt.json", {})
+    prepared.binding = "c" * 64
+    with pytest.raises(local.Blocked, match="RECOVERY_EVIDENCE_CHANGED"):
+        recovery.record_approval(prepared, evidence)
+    assert not recovery.versioned_approval_path(prepared).exists()
 
 
 @pytest.mark.parametrize("child_fails", [False, True])

@@ -112,7 +112,7 @@ def test_refused_consent_cannot_create_approval_or_read_key(prepared, monkeypatc
     interactive(monkeypatch, prepared)
     monkeypatch.setattr("builtins.input", lambda prompt: "no")
     monkeypatch.setattr(local, "read_secret", lambda root: pytest.fail("key reader called"))
-    with pytest.raises(local.Blocked, match="LIVE_BLOCKED"):
+    with pytest.raises(local.Blocked, match="FINAL_CONSENT_NOT_GIVEN"):
         local.run(prepared)
     directory = prepared.root / local.STORAGE
     assert not (directory / "approval.json").exists() and not (directory / "attempt.json").exists()

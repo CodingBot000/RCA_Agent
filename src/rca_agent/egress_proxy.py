@@ -82,6 +82,18 @@ def validate_http(operation, data):
     return path
 
 
+def upstream_error_code(status, result):
+    error = result.get("error") if isinstance(result, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    if status == 404 and code == "model_not_found":
+        return "MODEL_NOT_FOUND"
+    if status == 429 and code == "insufficient_quota":
+        return "API_QUOTA_EXCEEDED"
+    if status in (401, 403, 429):
+        return f"HTTP_{status}"
+    return "HTTP_5XX" if status >= 500 else "HTTP_ERROR"
+
+
 def sanitize_upstream(operation, status, result):
     if status >= 400:
         return {"error": {"type": "upstream_http_error"}}
@@ -355,15 +367,14 @@ class EgressProxy:
             content = response.read(MAX_RESPONSE + 1)
             if expired.is_set():
                 raise TimeoutError("Proxy deadline exceeded")
-            result = parse_frame(content, MAX_RESPONSE)
+            try:
+                result = parse_frame(content, MAX_RESPONSE)
+            except ValueError:
+                if response.status < 400:
+                    raise
+                result = {}
             if response.status >= 400:
-                self.record_error(
-                    "HTTP_429"
-                    if response.status == 429
-                    else "HTTP_5XX"
-                    if response.status >= 500
-                    else "HTTP_ERROR"
-                )
+                self.record_error(upstream_error_code(response.status, result))
                 self.blocked = True
             if operation == "complete" and response.status == 200:
                 if not isinstance(result.get("usage"), dict):

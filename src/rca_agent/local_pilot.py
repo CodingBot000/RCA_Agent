@@ -40,8 +40,8 @@ def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
-def private_read(path):
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+def private_bytes(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         info = os.fstat(fd)
         if (
@@ -52,9 +52,20 @@ def private_read(path):
             or info.st_size > 65536
         ):
             raise Blocked("PRIVATE_STORAGE_UNSAFE")
-        return json.loads(os.read(fd, 65537))
+        data = os.read(fd, 65537)
+        after = os.fstat(fd)
+        if len(data) != info.st_size or (info.st_mtime_ns, info.st_ctime_ns) != (
+            after.st_mtime_ns,
+            after.st_ctime_ns,
+        ):
+            raise Blocked("PRIVATE_STORAGE_UNSAFE")
+        return data
     finally:
         os.close(fd)
+
+
+def private_read(path):
+    return json.loads(private_bytes(path))
 
 
 def private_directory(path):
@@ -320,6 +331,8 @@ def command(prepared, approval, controls, fd):
         "address-family-policy": controls["family_policy"],
     }.items():
         args.extend(["--" + flag, str(value)])
+    if Path(approval).name == "recovery-live-approval.json":
+        args.append("--recover")
     return args + ["--live"]
 
 
@@ -481,7 +494,7 @@ def invoke(prepared, approval, controls, raw):
             proc.stdout.close()
 
 
-def run(prepared):
+def run(prepared, *, recover=False):
     require_terminal()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     base = prepared.root / "pilot-private-results"
@@ -489,8 +502,12 @@ def run(prepared):
     directory = prepared.root / STORAGE
     private_directory(directory)
     with owner_lock(directory):
-        attempt = directory / "attempt.json"
-        if os.path.lexists(attempt) or os.path.lexists(directory / "approval.json"):
+        attempt = directory / ("recovery-attempt.json" if recover else "attempt.json")
+        if recover:
+            from rca_agent.pilot_recovery import validate_recovery
+
+            recovery = validate_recovery(prepared)
+        elif os.path.lexists(attempt) or os.path.lexists(directory / "approval.json"):
             raise Blocked("EXISTING_ATTEMPT_MANUAL_REVIEW")
         r = prepared.config["runtime"]
         probe = run_probe(
@@ -503,24 +520,29 @@ def run(prepared):
             raise Blocked("LIVE_BLOCKED")
         if prepare(prepared.root).binding != prepared.binding:
             raise Blocked("INPUT_CHANGED")
-        output = directory / "artifacts"
+        if recover and validate_recovery(prepared) != recovery:
+            raise Blocked("RECOVERY_EVIDENCE_CHANGED")
+        output = directory / ("recovery-artifacts" if recover else "artifacts")
         private_directory(output)
         controls = {
             **r,
-            "journal_volume": "rca-pilot-journal-" + uuid.uuid4().hex,
+            "journal_volume": recovery["journal_volume"]
+            if recover
+            else "rca-pilot-journal-" + uuid.uuid4().hex,
             "private_output": str(output),
         }
         # Claim before approval/key/HTTP. A crash or cancellation must never silently start a new attempt.
-        private_create(
-            attempt,
-            {
-                "state": "CLAIMED_MANUAL_REVIEW_UNTIL_SETTLED",
-                "binding": prepared.binding,
-                "runtime": controls,
-                "created": time.time(),
-            },
-        )
-        approval = directory / "approval.json"
+        claim = {
+            "state": "CLAIMED_MANUAL_REVIEW_UNTIL_SETTLED",
+            "binding": prepared.binding,
+            "runtime": controls,
+            "created": time.time(),
+        }
+        if recover:
+            claim["recovery_id"] = uuid.uuid4().hex
+            claim["recovery_approval_sha256"] = recovery["approval_sha256"]
+        private_create(attempt, claim)
+        approval = directory / ("recovery-live-approval.json" if recover else "approval.json")
         raw = None
         created = False
         try:
@@ -539,7 +561,9 @@ def run(prepared):
             if prepare(prepared.root).binding != prepared.binding:
                 raise Blocked("INPUT_CHANGED")
             result = invoke(prepared, approval, controls, raw)
-            private_create(directory / "outcome.json", result)
+            private_create(
+                directory / ("recovery-outcome.json" if recover else "outcome.json"), result
+            )
             return result
         finally:
             if raw is not None:
@@ -624,6 +648,11 @@ def status(root=ROOT):
         value = private_read(outcome)
         if value.get("status") in ("ANALYSIS_SUCCEEDED", "ANALYSIS_FAILED", "FAILED"):
             result["analysis_status"] = value["status"]
+    recovery_outcome = directory / "recovery-outcome.json"
+    if os.path.lexists(recovery_outcome):
+        value = private_read(recovery_outcome)
+        if value.get("status") in ("ANALYSIS_SUCCEEDED", "ANALYSIS_FAILED", "FAILED"):
+            result["recovery_analysis_status"] = value["status"]
     return result
 
 
@@ -638,18 +667,23 @@ def main():
     modes.add_argument(
         "--status", action="store_true", help="read existing private journal; never retry"
     )
+    modes.add_argument(
+        "--recover",
+        action="store_true",
+        help="use the one-shot recovery approval and require final terminal consent",
+    )
     try:
         args = parser.parse_args()
         if args.status:
             print(json.dumps(status(), sort_keys=True))
             return
-        if args.run:
+        if args.run or args.recover:
             require_terminal()  # Fail before any local approval files or WAN connections.
         prepared = prepare()
-        if not args.run and os.path.lexists(ROOT / STORAGE / "attempt.json"):
+        if not (args.run or args.recover) and os.path.lexists(ROOT / STORAGE / "attempt.json"):
             raise Blocked("EXISTING_ATTEMPT_MANUAL_REVIEW")
-        if args.run:
-            result = run(prepared)
+        if args.run or args.recover:
+            result = run(prepared, recover=args.recover)
         else:
             result = {
                 "status": "READY_OFFLINE",
@@ -662,7 +696,7 @@ def main():
                 "original_case_disjoint": True,
             }
         print(json.dumps(result, sort_keys=True))
-        if result["status"] != "ANALYSIS_SUCCEEDED" and args.run:
+        if result["status"] != "ANALYSIS_SUCCEEDED" and (args.run or args.recover):
             raise SystemExit(2)
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - never print credential or private exception detail
         codes = {
@@ -688,6 +722,10 @@ def main():
             "ENV_KEY_MISSING",
             "ENV_KEY_INVALID",
             "ENV_KEY_DUPLICATE",
+            "RECOVERY_NOT_APPROVED",
+            "RECOVERY_ALREADY_CLAIMED",
+            "RECOVERY_EVIDENCE_CHANGED",
+            "RECOVERY_DOCKER_CHANGED",
         }
         reason = (
             str(exc)

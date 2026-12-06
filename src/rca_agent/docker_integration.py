@@ -17,7 +17,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from rca_agent.docker_probe import docker
-from rca_agent.graph import CaseContext, ObservationLimits, initial_metric_query
+from rca_agent.graph import (
+    CaseContext,
+    ObservationLimits,
+    initial_metric_query,
+    initial_signal_queries,
+)
 from rca_agent.integrated_worker import IDENTITY, MAXIMUM
 from rca_agent.ipc_protocol import IPCError, ReplayCache, validate_request, validate_response
 from rca_agent.ipc_runner import ExecutionCounters, FrameReader, FrameWriter, IPCConfig
@@ -252,6 +257,23 @@ def validate_seed(request, context):
         raise IPCError("invalid initial evidence")
 
 
+def validate_three_signals(request, context, max_records):
+    payload = request["payload"]
+    rows = payload["observations"]
+    expected = initial_signal_queries(CaseContext(**context), max_records)
+    if payload["phase"] != "hypothesize" or len(rows) != len(expected):
+        raise IPCError("expected three initial observations")
+    for observation, query in zip(rows, expected, strict=True):
+        arguments = {key: value for key, value in query.items() if key != "kind"}
+        if (
+            observation["source"] != query["kind"]
+            or observation["case_id"] != context["case_id"]
+            or observation["arguments"] != arguments
+            or not 1 <= len(observation["records"]) <= max_records
+        ):
+            raise IPCError("invalid initial observation")
+
+
 def run_session(
     fault="none",
     blind_source=None,
@@ -262,6 +284,7 @@ def run_session(
     private_output=None,
     runtime=None,
     seed_metrics=False,
+    three_signals=False,
 ):
     if fault not in {
         "none",
@@ -286,7 +309,8 @@ def run_session(
     ):
         raise ValueError("live runtime cannot use a Mock or missing deployment")
     identity = runtime.identity if runtime is not None else IDENTITY
-    expected_mock_calls = (4 if seed_metrics else 6) if all_signals else 2
+    all_signals = all_signals or three_signals
+    expected_mock_calls = 1 if three_signals else (4 if seed_metrics else 6) if all_signals else 2
     started = time.monotonic()
     prefix = "rca-e2e-" + uuid.uuid4().hex
     volume = prefix + "-channel"
@@ -326,6 +350,9 @@ def run_session(
             if all_signals and runtime is None:
                 b = replace(b, max_calls=7, max_tool_calls=3, max_iterations=3)
             total = runtime.total_budget if runtime is not None else b
+            if three_signals and min(b.max_tool_calls, total.max_tool_calls) < 3:
+                raise ValueError("three initial queries require three tool calls")
+            seed_rows = runtime.observation_limits.max_records if runtime is not None else 1
             common = {
                 "case_id": case_id,
                 "case_budget": {**asdict(b), "max_cost_usd": str(b.max_cost_usd)},
@@ -336,6 +363,7 @@ def run_session(
                 "signals": ["metrics", "logs", "traces"] if all_signals else ["metrics"],
                 "private_artifact": private_output is not None,
                 "seed_metrics": seed_metrics,
+                "three_signals": three_signals,
             }
             if runtime is not None:
                 common.update(runtime.public_role_config())
@@ -586,7 +614,11 @@ print('wrong_uid_denied')
                                 else "UNAVAILABLE",
                                 "tool_calls": sum(counters.tool_calls.values()),
                                 "iterations": sum(counters.iterations.values()),
-                                "signals_observed": ["metrics"] if seeded else [],
+                                "signals_observed": (
+                                    ["logs", "metrics", "traces"] if three_signals else ["metrics"]
+                                )
+                                if seeded
+                                else [],
                             }
                             break
                         if (
@@ -665,6 +697,12 @@ print('wrong_uid_denied')
                     counters.tool_calls[case_id] = 1
                     seeded = True
                 previous = cache.lookup(message)
+                if three_signals and previous is None:
+                    if seeded:
+                        raise IPCError("only one model request is allowed in this trial")
+                    validate_three_signals(message, context, seed_rows)
+                    counters.tool_calls[case_id] = 3
+                    seeded = True
                 if previous is None:
                     counters.begin(message)
                 bw.write({"invalid": "frame"} if fault == "bad_ipc" else message, 5)

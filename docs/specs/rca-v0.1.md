@@ -151,4 +151,6 @@ PR #16 이후 개발용 1건은 사용자 지정 모델/Budget/runtime으로 오
 
 ## Journal 조사와 복구 경계
 
+현재 유료 실행은 [프로젝트 승인 명세](pilot-project-approval.md)의 채팅 지속 승인도 사용할 수 있다. 이 기록을 적용하는 실행에서는 로컬 터미널의 확인 문구를 반복하지 않는다.
+
 별도 host 진단기는 owner-only 기존 기록·Git 소스·image 식별자 binding 및 local Unix Docker context/volume을 읽기 전용으로 대조한다. 실제 키·API를 사용하지 않고 기존 기록·volume·청구 상태를 변경하지 않는다. 누락 volume을 mount해 생성하지 않으며 읽은 journal의 SENT 상태도 변환하지 않는다. 충분한 pre-dispatch 근거는 수동 복구 계획의 조건일 뿐 실제 복구나 유료 실행 승인이 아니다. 별도 사용자 승인과 감사 기록 없이 attempt 삭제/초기화·새 journal 우회·청구 정산을 허용하지 않는다. 상세 근거와 수동 절차 설계는 `pilot-journal-investigation.md`를 따른다.

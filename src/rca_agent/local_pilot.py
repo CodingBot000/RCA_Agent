@@ -29,6 +29,8 @@ from rca_agent.wan_tls_probe import run_probe
 ROOT = Path(__file__).resolve().parents[2]
 CONFIRM = "동의하고 개발용 1건 유료 실행 승인"
 STORAGE = Path("pilot-private-results/local-pilot-v09")
+PROJECT_APPROVAL = "project-paid-approval.json"
+PROJECT_REVOCATION = "project-paid-approval-revoked.json"
 CODEX_MARKERS = ("CODEX_THREAD_ID", "CODEX_CI", "CODEX_SANDBOX", "CODEX_MANAGED_BY_NPM")
 
 
@@ -91,6 +93,48 @@ def private_create(path, value):
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def project_approval(root):
+    directory = root / STORAGE
+    if os.path.lexists(directory / PROJECT_REVOCATION):
+        raise Blocked("PROJECT_APPROVAL_REVOKED")
+    try:
+        raw = private_bytes(directory / PROJECT_APPROVAL)
+    except FileNotFoundError:
+        raise Blocked("PROJECT_APPROVAL_NOT_RECORDED") from None
+    data = json.loads(raw)
+    if (
+        data.get("schema") != "rca-project-paid-approval-1"
+        or data.get("source") != "explicit_workspace_user_chat"
+        or data.get("scope") != "rca-agent-openai-execution"
+        or data.get("operator_uid") != os.getuid()
+        or data.get("workspace") != str(root.resolve())
+        or data.get("approved") is not True
+    ):
+        raise Blocked("PROJECT_APPROVAL_INVALID")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def record_project_approval(root):
+    directory = root / STORAGE
+    if os.path.lexists(directory / PROJECT_REVOCATION):
+        raise Blocked("PROJECT_APPROVAL_REVOKED")
+    path = directory / PROJECT_APPROVAL
+    if not os.path.lexists(path):
+        private_create(
+            path,
+            {
+                "schema": "rca-project-paid-approval-1",
+                "source": "explicit_workspace_user_chat",
+                "scope": "rca-agent-openai-execution",
+                "workspace": str(root.resolve()),
+                "operator_uid": os.getuid(),
+                "approved": True,
+                "recorded_at": time.time(),
+            },
+        )
+    return project_approval(root)
 
 
 @contextmanager
@@ -523,8 +567,17 @@ def unused_recovery_approval(directory):
     )
 
 
-def run(prepared, *, recover=False, follow_up=False, seeded=False, three_signals=False):
-    require_terminal()
+def run(
+    prepared,
+    *,
+    recover=False,
+    follow_up=False,
+    seeded=False,
+    three_signals=False,
+    chat_approved=False,
+):
+    if not chat_approved:
+        require_terminal()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     base = prepared.root / "pilot-private-results"
     private_directory(base)
@@ -545,6 +598,7 @@ def run(prepared, *, recover=False, follow_up=False, seeded=False, three_signals
 
         validate = validate_recovery
     with owner_lock(directory):
+        project_grant = project_approval(prepared.root) if chat_approved else None
         attempt = directory / (prefix + "attempt.json")
         if validate is not None:
             authorization = validate(prepared)
@@ -567,17 +621,22 @@ def run(prepared, *, recover=False, follow_up=False, seeded=False, three_signals
             print("첫 모델 호출 전에 사례 범위 안의 Metrics 한 행을 조회해 증거로 전달합니다.")
         elif follow_up:
             print("수정된 코드로 같은 개발 사례를 1회 검증합니다. 이전 journal은 보존됩니다.")
-        print(notice(prepared))
-        try:
-            consent = input(CONFIRM + ": ")
-        except EOFError:
-            raise Blocked("FINAL_CONSENT_NOT_GIVEN") from None
-        if consent != CONFIRM:
-            raise Blocked("FINAL_CONSENT_NOT_GIVEN")
+        if project_grant is None:
+            print(notice(prepared))
+            try:
+                consent = input(CONFIRM + ": ")
+            except EOFError:
+                raise Blocked("FINAL_CONSENT_NOT_GIVEN") from None
+            if consent != CONFIRM:
+                raise Blocked("FINAL_CONSENT_NOT_GIVEN")
+        else:
+            print("사용자가 채팅에서 기록한 프로젝트 실행 승인을 적용합니다.")
         if prepare(prepared.root).binding != prepared.binding:
             raise Blocked("INPUT_CHANGED")
         if validate is not None and validate(prepared) != authorization:
             raise Blocked("RECOVERY_EVIDENCE_CHANGED")
+        if project_grant is not None and project_approval(prepared.root) != project_grant:
+            raise Blocked("PROJECT_APPROVAL_INVALID")
         output = directory / (prefix + "artifacts")
         private_directory(output)
         controls = {
@@ -597,6 +656,8 @@ def run(prepared, *, recover=False, follow_up=False, seeded=False, three_signals
         if validate is not None:
             claim["recovery_id"] = uuid.uuid4().hex
             claim["recovery_approval_sha256"] = authorization["approval_sha256"]
+        if project_grant is not None:
+            claim["project_approval_sha256"] = project_grant
         private_create(attempt, claim)
         approval = directory / (prefix + "live-approval.json" if prefix else "approval.json")
         outcome = directory / (prefix + "outcome.json")
@@ -617,6 +678,8 @@ def run(prepared, *, recover=False, follow_up=False, seeded=False, three_signals
             raw = read_secret(prepared.root)
             if prepare(prepared.root).binding != prepared.binding:
                 raise Blocked("INPUT_CHANGED")
+            if project_grant is not None and project_approval(prepared.root) != project_grant:
+                raise Blocked("PROJECT_APPROVAL_INVALID")
             result = invoke(prepared, approval, controls, raw)
             private_create(outcome, result)
             return result
@@ -782,8 +845,34 @@ def main():
     modes.add_argument(
         "--prepare-three-signals", action="store_true", help="prepare the three-signal trial"
     )
+    modes.add_argument(
+        "--record-project-approval", action="store_true", help="record explicit chat approval"
+    )
+    modes.add_argument(
+        "--revoke-project-approval", action="store_true", help="end project approval"
+    )
+    parser.add_argument(
+        "--chat-approved", action="store_true", help="use recorded project approval"
+    )
+    parser.add_argument(
+        "--refresh-prepared", action="store_true", help="bind unused preparation to reviewed code"
+    )
     try:
         args = parser.parse_args()
+        if args.record_project_approval or args.revoke_project_approval:
+            directory = ROOT / STORAGE
+            private_directory(ROOT / "pilot-private-results")
+            private_directory(directory)
+            with owner_lock(directory):
+                if args.record_project_approval:
+                    record_project_approval(ROOT)
+                    state = "PROJECT_APPROVAL_ACTIVE"
+                else:
+                    if not os.path.lexists(directory / PROJECT_REVOCATION):
+                        private_create(directory / PROJECT_REVOCATION, {"revoked_at": time.time()})
+                    state = "PROJECT_APPROVAL_REVOKED"
+            print(json.dumps({"status": state}))
+            return
         if args.status:
             print(json.dumps(status(), sort_keys=True))
             return
@@ -802,7 +891,9 @@ def main():
             )
             return
         execute = args.run or args.recover or args.follow_up or args.seeded or args.three_signals
-        if execute:
+        if args.chat_approved:
+            project_approval(ROOT)
+        elif execute:
             require_terminal()  # Fail before any local approval files or WAN connections.
         prepared = prepare()
         if args.prepare_follow_up or args.prepare_seeded or args.prepare_three_signals:
@@ -819,9 +910,17 @@ def main():
                         seeded=args.prepare_seeded,
                         three_signals=args.prepare_three_signals,
                     )
-                validate_follow_up(
-                    prepared, seeded=args.prepare_seeded, three_signals=args.prepare_three_signals
-                )
+                options = {
+                    "seeded": args.prepare_seeded,
+                    "three_signals": args.prepare_three_signals,
+                }
+                try:
+                    validate_follow_up(prepared, **options)
+                except Blocked as exc:
+                    if not args.refresh_prepared or str(exc) != "FOLLOW_UP_EVIDENCE_CHANGED":
+                        raise
+                    record_follow_up(prepared, refresh=True, **options)
+                    validate_follow_up(prepared, **options)
             print(json.dumps({"status": "FOLLOW_UP_READY", "live": "AWAITING_TERMINAL_CONSENT"}))
             return
         if not execute and os.path.lexists(ROOT / STORAGE / "attempt.json"):
@@ -833,6 +932,7 @@ def main():
                 follow_up=args.follow_up,
                 seeded=args.seeded,
                 three_signals=args.three_signals,
+                chat_approved=args.chat_approved,
             )
         else:
             result = {
@@ -881,6 +981,9 @@ def main():
             "FOLLOW_UP_ALREADY_CLAIMED",
             "FOLLOW_UP_NOT_PREPARED",
             "FOLLOW_UP_EVIDENCE_CHANGED",
+            "PROJECT_APPROVAL_NOT_RECORDED",
+            "PROJECT_APPROVAL_REVOKED",
+            "PROJECT_APPROVAL_INVALID",
         }
         reason = (
             str(exc)

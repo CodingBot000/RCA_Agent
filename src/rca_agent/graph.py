@@ -416,7 +416,9 @@ def run_agent(
                     valid = False
                     break
         failure = ""
-        if not valid:
+        if not valid and three_signals:
+            failure = "invalid_or_insufficient_evidence"
+        elif not valid:
             failure = (
                 "tool_call_limit"
                 if s["calls"] >= limits.max_tool_calls

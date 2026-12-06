@@ -24,6 +24,7 @@ from rca_agent.docker_integration import source_hash
 from rca_agent.graph import ObservationLimits
 from rca_agent.model_broker import Budget
 from rca_agent.pilot import CATALOG, SafeParser, development_case, plan
+from rca_agent.pilot_errors import Blocked
 from rca_agent.wan_tls_probe import run_probe
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,10 +33,6 @@ STORAGE = Path("pilot-private-results/local-pilot-v09")
 PROJECT_APPROVAL = "project-paid-approval.json"
 PROJECT_REVOCATION = "project-paid-approval-revoked.json"
 CODEX_MARKERS = ("CODEX_THREAD_ID", "CODEX_CI", "CODEX_SANDBOX", "CODEX_MANAGED_BY_NPM")
-
-
-class Blocked(ValueError):
-    """Only fixed codes may be exposed; exception detail is never printed."""
 
 
 def digest(path):

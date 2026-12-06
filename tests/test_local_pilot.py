@@ -241,6 +241,13 @@ def test_no_run_from_captured_or_codex_terminal(monkeypatch, capsys):
     assert "LIVE_BLOCKED" in capsys.readouterr().out
 
 
+def test_cli_and_imported_helpers_share_the_same_blocked_error():
+    import runpy
+
+    cli = runpy.run_path(local.__file__)
+    assert cli["Blocked"] is local.Blocked
+
+
 def test_launcher_argument_errors_never_echo_accidental_secrets(monkeypatch, capsys):
     monkeypatch.setattr(local.sys, "argv", ["local_pilot", "--api-key", "SYNTHETIC_SECRET_CANARY"])
     with pytest.raises(SystemExit):

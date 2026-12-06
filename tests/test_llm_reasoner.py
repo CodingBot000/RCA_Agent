@@ -295,6 +295,19 @@ def test_three_signal_trial_sends_every_observation_in_one_model_call(tools):
     assert len(p.payloads) == 1
 
 
+def test_three_signal_trial_reports_failed_hypothesis_instead_of_tool_overrun(tools):
+    p = FakeProvider([ProviderResult('{"hypotheses":[]}', usage())], 20)
+    state = run_agent(
+        tools,
+        LLMReasoner(make_broker(p, max_tool_calls=3)),
+        Limits(3, 2),
+        ObservationLimits(2, 12000),
+        three_signals=True,
+    )
+    assert state["failure"] == "invalid_or_insufficient_evidence"
+    assert state["calls"] == 3 and len(p.payloads) == 1
+
+
 @pytest.mark.parametrize(
     "limit,expected,calls", [(2, "tool_call_limit", 0), (3, "seed_evidence_unavailable", 2)]
 )

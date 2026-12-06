@@ -70,7 +70,7 @@ def docker_snapshot(retained_volume=None):
         engine = docker("--context", name, "info", "--format", "{{.ID}}")
         volumes = docker("--context", name, "volume", "ls", "--format", "{{.Name}}").splitlines()
         journals = {volume for volume in volumes if volume.startswith("rca-pilot-journal-")}
-        expected = {retained_volume} if retained_volume is not None else set()
+        expected = retained_journals(retained_volume)
         if not engine or journals != expected:
             raise Blocked("RECOVERY_DOCKER_CHANGED")
         contexts[name] = {"endpoint": host, "engine": engine}
@@ -152,15 +152,15 @@ def validate_recovery(prepared, *, claimed=False):
     return {**approval, "approval_sha256": sha(raw)}
 
 
-def claim_dispatch(args, controls, *, follow_up=False):
+def claim_dispatch(args, controls, *, follow_up=False, seeded=False):
     """Check the final approval's scope and consume the dispatch gate before deployment."""
     prepared = prepare()
     directory = prepared.root / STORAGE
-    prefix = "follow-up-" if follow_up else "recovery-"
-    if follow_up:
+    prefix = "seeded-" if seeded else "follow-up-" if follow_up else "recovery-"
+    if follow_up or seeded:
         from rca_agent.pilot_follow_up import validate_follow_up
 
-        recovery = validate_follow_up(prepared, claimed=True)
+        recovery = validate_follow_up(prepared, claimed=True, seeded=seeded)
     else:
         recovery = validate_recovery(prepared, claimed=True)
     claim = private_read(directory / (prefix + "attempt.json"))
@@ -191,13 +191,23 @@ def claim_dispatch(args, controls, *, follow_up=False):
         {"recovery_id": claim["recovery_id"], "created": time.time()},
     )
     parameters = (recovery["docker"], claim["recovery_id"])
+    if seeded:
+        return (*parameters, recovery["retained_volumes"])
     return (*parameters, recovery["retained_volume"]) if follow_up else parameters
+
+
+def retained_journals(retained_volume):
+    if retained_volume is None:
+        return set()
+    if isinstance(retained_volume, str):
+        return {retained_volume}
+    return set(retained_volume)
 
 
 def create_journal(volume, expected_docker, recovery_id, retained_volume=None):
     """Create only the recorded, absent name and verify this creation owns its label."""
     snapshot = docker_snapshot() if retained_volume is None else docker_snapshot(retained_volume)
-    if volume == retained_volume or snapshot != expected_docker:
+    if volume in retained_journals(retained_volume) or snapshot != expected_docker:
         raise Blocked("RECOVERY_DOCKER_CHANGED")
     prefix = ("--context", expected_docker["active"])
     docker(
@@ -214,7 +224,7 @@ def create_journal(volume, expected_docker, recovery_id, retained_volume=None):
 
 
 def check_journal(volume, expected_docker, recovery_id, retained_volume=None):
-    if volume == retained_volume:
+    if volume in retained_journals(retained_volume):
         raise Blocked("RECOVERY_DOCKER_CHANGED")
     active = expected_docker["active"]
     if (

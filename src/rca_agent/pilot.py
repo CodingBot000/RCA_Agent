@@ -248,6 +248,7 @@ def parser():
     mode = p.add_mutually_exclusive_group()
     mode.add_argument("--recover", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--follow-up", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--seeded", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--live", action="store_true")
     return p
 
@@ -278,7 +279,7 @@ def main():
     args = None
     try:
         args = parser().parse_args()
-        if (args.recover or args.follow_up) and not args.live:
+        if (args.recover or args.follow_up or args.seeded) and not args.live:
             raise PilotError("LIVE_BLOCKED")
         values = {key: getattr(args, key) for key in Budget.__dataclass_fields__}
         b = Budget(**values)
@@ -317,9 +318,11 @@ def main():
             )
             if any(value is None for value in required):
                 raise PilotError("LIVE_BLOCKED")
-            if (args.approval_file.name == "recovery-live-approval.json") != args.recover or (
-                args.approval_file.name == "follow-up-live-approval.json"
-            ) != args.follow_up:
+            if (
+                (args.approval_file.name == "recovery-live-approval.json") != args.recover
+                or (args.approval_file.name == "follow-up-live-approval.json") != args.follow_up
+                or (args.approval_file.name == "seeded-live-approval.json") != args.seeded
+            ):
                 raise PilotError("LIVE_BLOCKED")
             from rca_agent.approval import approved_profile
             from rca_agent.docker_integration import run_session, source_hash
@@ -347,11 +350,11 @@ def main():
             plan(args.model, profile.total_budget, args.price_profile)
             try:
                 deployment_options = {}
-                if args.recover or args.follow_up:
+                if args.recover or args.follow_up or args.seeded:
                     from rca_agent.pilot_recovery import claim_dispatch
 
                     deployment_options["recovery"] = claim_dispatch(
-                        args, controls, follow_up=args.follow_up
+                        args, controls, follow_up=args.follow_up, seeded=args.seeded
                     )
                 with LiveDeployment(
                     profile,
@@ -370,6 +373,7 @@ def main():
                         extension=deployment,
                         private_output=args.private_output,
                         runtime=profile,
+                        seed_metrics=args.seeded,
                     )
                     result["transport_failure"] = deployment.failure_code()
                 output = report(

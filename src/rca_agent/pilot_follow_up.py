@@ -28,12 +28,11 @@ RECORDS = (
     "recovery-dispatch.json",
     "recovery-outcome.json",
 )
-CLAIMS = (
-    "follow-up-attempt.json",
-    "follow-up-dispatch.json",
-    "follow-up-live-approval.json",
-    "follow-up-outcome.json",
-)
+CLAIMS = ("attempt.json", "dispatch.json", "live-approval.json", "outcome.json")
+
+
+def prefix(seeded):
+    return "seeded-" if seeded else "follow-up-"
 
 
 def journal_rows(volume, context, claim_id):
@@ -115,7 +114,7 @@ def usage_summary(rows):
     }
 
 
-def prior_evidence(prepared):
+def prior_evidence(prepared, *, additional_volume=None):
     directory = prepared.root / STORAGE
     files = {name: private_bytes(directory / name) for name in RECORDS}
     attempt = json.loads(files["recovery-attempt.json"])
@@ -141,7 +140,7 @@ def prior_evidence(prepared):
         or artifact["request"]["payload"]["context"]["case_id"] != prepared.case.name
     ):
         raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
-    snapshot = docker_snapshot(old_volume)
+    snapshot = docker_snapshot((old_volume, additional_volume) if additional_volume else old_volume)
     rows = journal_rows(old_volume, snapshot["active"], dispatch["recovery_id"])
     if len(rows) != 2 or any(
         row["state"] != "COMPLETED"
@@ -167,58 +166,125 @@ def prior_evidence(prepared):
     }
 
 
-def record_follow_up(prepared):
+def seeded_evidence(prepared):
+    directory = prepared.root / STORAGE
+    names = (
+        APPROVAL,
+        "follow-up-attempt.json",
+        "follow-up-dispatch.json",
+        "follow-up-outcome.json",
+    )
+    files = {name: private_bytes(directory / name) for name in names}
+    previous, attempt, dispatch, outcome = (json.loads(files[name]) for name in names)
+    volume = attempt["runtime"]["journal_volume"]
+    if (
+        previous["schema"] != "pilot-follow-up-1"
+        or previous["journal_volume"] != volume
+        or attempt["recovery_approval_sha256"] != sha(files[APPROVAL])
+        or attempt["binding"] != previous["pilot_binding"]
+        or attempt["state"] != "CLAIMED_MANUAL_REVIEW_UNTIL_SETTLED"
+        or attempt["recovery_id"] != dispatch["recovery_id"]
+        or outcome.get("status") != "ANALYSIS_FAILED"
+        or outcome.get("failure_type") != "no_new_evidence"
+        or outcome.get("tool_calls") != 0
+        or outcome.get("usage_status") != "CONFIRMED"
+    ):
+        raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
+    earlier = prior_evidence(prepared, additional_volume=volume)
+    if volume == earlier["retained_volume"] or any(
+        previous.get(k) != v for k, v in earlier.items()
+    ):
+        raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
+    rows = journal_rows(volume, earlier["docker"]["active"], attempt["recovery_id"])
+    if (
+        len(rows) != outcome["model_calls"]
+        or not rows
+        or any(
+            row["state"] != "COMPLETED"
+            or not row["response_id"]
+            or row["model"] != prepared.config["model"]
+            for row in rows
+        )
+    ):
+        raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
+    usage = usage_summary(rows)
+    if (
+        outcome["input_tokens"] != usage["confirmed_input_tokens"]
+        or outcome["output_tokens"] != usage["confirmed_output_tokens"]
+        or Decimal(outcome["token_cost_upper_usd"])
+        != Decimal(usage["confirmed_token_cost_upper_usd"])
+    ):
+        raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
+    artifacts = list((directory / "follow-up-artifacts").glob("*.json"))
+    if len(artifacts) != 1:
+        raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
+    return {
+        **earlier,
+        "retained_volumes": sorted((earlier["retained_volume"], volume)),
+        "follow_up_records": {name: sha(data) for name, data in files.items()},
+        "follow_up_artifact": sha(private_bytes(artifacts[0])),
+        "follow_up_journal": sha(json.dumps(rows, sort_keys=True, allow_nan=False).encode()),
+    }
+
+
+def record_follow_up(prepared, *, seeded=False):
     """Record preparation explicitly requested by the operator, before terminal consent."""
     directory = prepared.root / STORAGE
-    if any(os.path.lexists(directory / name) for name in CLAIMS):
+    mode = prefix(seeded)
+    if any(os.path.lexists(directory / (mode + name)) for name in CLAIMS):
         raise Blocked("FOLLOW_UP_ALREADY_CLAIMED")
     private_create(
-        directory / APPROVAL,
+        directory / (mode + "approval.json"),
         {
-            "schema": "pilot-follow-up-1",
+            "schema": "pilot-seeded-1" if seeded else "pilot-follow-up-1",
             "operator_uid": os.getuid(),
             "recorded_at": time.time(),
             "pilot_binding": prepared.binding,
             "journal_volume": "rca-pilot-journal-" + uuid.uuid4().hex,
-            **prior_evidence(prepared),
+            **(seeded_evidence(prepared) if seeded else prior_evidence(prepared)),
         },
     )
 
 
-def validate_follow_up(prepared, *, claimed=False):
+def validate_follow_up(prepared, *, claimed=False, seeded=False):
     directory = prepared.root / STORAGE
-    if not claimed and any(os.path.lexists(directory / name) for name in CLAIMS):
+    mode = prefix(seeded)
+    if not claimed and any(os.path.lexists(directory / (mode + name)) for name in CLAIMS):
         raise Blocked("FOLLOW_UP_ALREADY_CLAIMED")
     try:
-        raw = private_bytes(directory / APPROVAL)
+        raw = private_bytes(directory / (mode + "approval.json"))
     except FileNotFoundError:
         raise Blocked("FOLLOW_UP_NOT_PREPARED") from None
     approval = json.loads(raw)
     if (
-        approval["schema"] != "pilot-follow-up-1"
+        approval["schema"] != ("pilot-seeded-1" if seeded else "pilot-follow-up-1")
         or approval["operator_uid"] != os.getuid()
         or approval["pilot_binding"] != prepared.binding
         or not re.fullmatch(r"rca-pilot-journal-[0-9a-f]{32}", approval["journal_volume"])
-        or approval["journal_volume"] == approval["retained_volume"]
-        or any(approval.get(key) != value for key, value in prior_evidence(prepared).items())
+        or approval["journal_volume"]
+        in approval.get("retained_volumes", [approval["retained_volume"]])
     ):
+        raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
+    evidence = seeded_evidence(prepared) if seeded else prior_evidence(prepared)
+    if any(approval.get(key) != value for key, value in evidence.items()):
         raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
     return {**approval, "approval_sha256": sha(raw)}
 
 
-def follow_up_status(root):
+def follow_up_status(root, *, seeded=False):
     directory = root / STORAGE
-    if not os.path.lexists(directory / "follow-up-attempt.json"):
-        validate_follow_up(prepare(root))
+    mode = prefix(seeded)
+    if not os.path.lexists(directory / (mode + "attempt.json")):
+        validate_follow_up(prepare(root), seeded=seeded)
         return {"status": "FOLLOW_UP_READY", "live": "AWAITING_TERMINAL_CONSENT", "journal": None}
-    attempt = private_read(directory / "follow-up-attempt.json")
+    attempt = private_read(directory / (mode + "attempt.json"))
     result = {
         "status": "FOLLOW_UP_STARTED",
         "started_at_utc": datetime.fromtimestamp(attempt["created"], UTC).isoformat(),
         "billing_status": "UNRECONCILED",
         "journal": None,
     }
-    outcome_path = directory / "follow-up-outcome.json"
+    outcome_path = directory / (mode + "outcome.json")
     if os.path.lexists(outcome_path):
         result["outcome"] = private_read(outcome_path)
         result["status"] = "FOLLOW_UP_FINISHED"
@@ -226,7 +292,7 @@ def follow_up_status(root):
             outcome_path.stat().st_mtime, UTC
         ).isoformat()
     # A claimed attempt can stop before journal creation. In that case the counts are unknown.
-    raw_approval = private_bytes(directory / APPROVAL)
+    raw_approval = private_bytes(directory / (mode + "approval.json"))
     approval = json.loads(raw_approval)
     if attempt["recovery_approval_sha256"] != sha(raw_approval):
         raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")

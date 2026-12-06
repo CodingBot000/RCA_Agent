@@ -15,6 +15,9 @@ from pathlib import Path
 from rca_agent.local_pilot import (
     STORAGE,
     SafeParser,
+    owner_lock,
+    prepare,
+    private_bytes,
     private_create,
     private_directory,
 )
@@ -175,6 +178,33 @@ def image_candidates(log=BUILD_LOG):
             if match:
                 result.add(match.group())
     return result
+
+
+def saved_image_candidates(root, hashes):
+    """Treat prior receipt IDs as candidates and independently recalculate the binding."""
+    directory = root / "pilot-private-results/journal-audits"
+    if not directory.exists():
+        return set()
+    info = os.lstat(directory)
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or stat.S_IMODE(info.st_mode) != 0o700
+        or info.st_uid != os.getuid()
+    ):
+        raise ValueError("unsafe receipt directory")
+    candidates = set()
+    for path in directory.glob("*.json"):
+        raw = private_bytes(path)
+        value = json.loads(raw)
+        if (
+            value["private_record_sha256"] == hashes
+            and value["report"]["historical_commit"] == HISTORICAL_COMMIT
+        ):
+            for pair in value["matched_image_ids"]:
+                candidates.update(
+                    image for image in pair if re.fullmatch(r"sha256:[0-9a-f]{64}", image)
+                )
+    return candidates
 
 
 def binding_matches(root, attempt, image_ids, source):
@@ -343,12 +373,14 @@ def classify(outcome, binding_match, barrier, rows):
     }
 
 
-def investigate(root=ROOT):
+def investigate(root=ROOT, *, use_saved_receipt=False):
     root = Path(root)
     attempt, outcome, hashes = protected_records(root)
     source, pilot = historical_source(root)
     rows, engines, cached = docker_inventory(attempt["runtime"]["journal_volume"])
     candidates = image_candidates() | cached
+    if use_saved_receipt:
+        candidates |= saved_image_candidates(root, hashes)
     matches = binding_matches(root, attempt, candidates, source)
     barrier = source == HISTORICAL_SOURCE and predispatch_barrier(pilot)
     report = classify(outcome, len(matches) == 1, barrier, rows)
@@ -401,14 +433,41 @@ def write_receipt(root, value):
 
 def main():
     parser = SafeParser(description=__doc__)
-    parser.add_argument(
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument(
         "--record",
         action="store_true",
         help="write a new private diagnostic receipt; never authorizes recovery",
     )
+    modes.add_argument(
+        "--prepare-recovery",
+        action="store_true",
+        help="record user-approved recovery after confirming no requests or costs in the documented window",
+    )
     try:
         args = parser.parse_args()
-        report, receipt = investigate()
+        if args.prepare_recovery:
+            from rca_agent.pilot_recovery import record_approval, validate_recovery
+
+            prepared = prepare()
+            with owner_lock(ROOT / STORAGE):
+                directory = ROOT / STORAGE
+                if os.path.lexists(directory / "recovery-approval.json"):
+                    validate_recovery(prepared)
+                else:
+                    _, receipt = investigate(use_saved_receipt=True)
+                    record_approval(prepared, receipt)
+            print(
+                json.dumps(
+                    {
+                        "recovery_prepared": True,
+                        "execution_state": "LIVE_BLOCKED",
+                        "billing_status": "UNRECONCILED",
+                    }
+                )
+            )
+            return
+        report, receipt = investigate(use_saved_receipt=True)
         if args.record:
             write_receipt(ROOT, receipt)
         print(json.dumps(report, sort_keys=True))

@@ -188,3 +188,5 @@ v0.8 최종 사전점검은 [선택 설정](configs/pilot-preflight-v0.8.json)�
 실패/중단 후 명령을 반복하거나 private attempt/journal을 지워 새 요청으로 우회하지 않는다. `python -m rca_agent.local_pilot --status`로 동일 journal의 집계만 읽고 수동 확인한다. 이번 구현 작업에서는 실제 키·운영 승인·유료 요청을 사용하지 않았고 LIVE_BLOCKED를 유지했다.
 
 Journal 누락 조사는 `uv run --locked --no-sync python scripts/audit_pilot_attempt.py`로 읽기 전용 수행한다. `--record`는 별도 owner-only 진단 receipt만 저장하며 복구를 승인하거나 실행하지 않는다. [조사 근거·수동 복구 설계](docs/specs/pilot-journal-investigation.md)를 따른다. 과거 binding·코드 경계가 입증되지 않거나 journal이 상충하면 BLOCKED를 유지한다. 누락 journal의 건수를 0으로 간주하지 않는다.
+
+수동 복구 승인이 기록된 경우 독립 로컬 터미널에서 `.venv/bin/python -m rca_agent.local_pilot --recover`로 일회성 복구를 시작한다. 최종 유료 실행 문구를 입력한 뒤 하나의 개발 사례가 OpenAI API로 전송된다. [복구 실행 조건과 기록](docs/specs/pilot-one-shot-recovery.md)을 확인한다.

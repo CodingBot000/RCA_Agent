@@ -55,6 +55,8 @@ uv run --locked --no-sync python scripts/audit_pilot_attempt.py --record
 
 ## 별도 승인이 필요한 수동 복구 설계 — 이번에는 미실행
 
+후속 작업으로 [일회성 복구 경로](pilot-one-shot-recovery.md)를 구현했다. 아래 내용은 조사 당시의 설계 기록이다.
+
 이 작업의 진단기에는 reset/recover/재실행 기능이 없다. 다음은 후속 수동 복구의 수락 조건이며, 사용자 승인 없이 runtime gate를 열지 않는다.
 
 1. 사용자는 이 시도의 pre-dispatch 근거와 한계를 검토하고, 기록을 보존한 **복구 준비만** 별도 승인한다. 이는 유료 실행 승인이 아니다. 계정 측 상충이 있거나 확신이 없으면 승인하지 않는다.

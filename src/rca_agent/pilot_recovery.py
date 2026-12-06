@@ -1,0 +1,215 @@
+"""Host-side evidence and one-shot recovery gates for a recorded pre-dispatch failure."""
+
+import hashlib
+import json
+import os
+import re
+import time
+
+from rca_agent.docker_probe import docker
+from rca_agent.local_pilot import (
+    STORAGE,
+    Blocked,
+    prepare,
+    private_bytes,
+    private_create,
+    private_directory,
+    private_read,
+)
+
+RECORDS = ("attempt.json", "outcome.json")
+APPROVAL = "recovery-approval.json"
+LIVE_APPROVAL = "recovery-live-approval.json"
+USAGE_WINDOW = "2026-11-17 03:00–03:45 KST"
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def original_records(directory):
+    files = {name: private_bytes(directory / name) for name in RECORDS}
+    attempt = json.loads(files["attempt.json"])
+    volume = attempt["runtime"]["journal_volume"]
+    if (
+        attempt["state"] != "CLAIMED_MANUAL_REVIEW_UNTIL_SETTLED"
+        or not isinstance(volume, str)
+        or not re.fullmatch(r"rca-pilot-journal-[a-z0-9-]+", volume)
+        or json.loads(files["outcome.json"])
+        != {
+            "status": "FAILED",
+            "failure_type": "INVALID_CONFIGURATION",
+            "billing_status": "UNRECONCILED",
+            "actual_cost_usd": None,
+        }
+    ):
+        raise Blocked("RECOVERY_EVIDENCE_CHANGED")
+    return volume, {name: sha(data) for name, data in files.items()}
+
+
+def docker_snapshot():
+    if {"DOCKER_HOST", "DOCKER_CONTEXT"} & os.environ.keys():
+        raise Blocked("RECOVERY_DOCKER_CHANGED")
+    active = docker("context", "show")
+    names = sorted(docker("context", "ls", "--format", "{{.Name}}").splitlines())
+    if active not in names:
+        raise Blocked("RECOVERY_DOCKER_CHANGED")
+    contexts = {}
+    for name in names:
+        context = json.loads(docker("context", "inspect", name))[0]
+        host = context["Endpoints"]["docker"]["Host"]
+        if not host.startswith("unix://"):
+            raise Blocked("RECOVERY_DOCKER_CHANGED")
+        engine = docker("--context", name, "info", "--format", "{{.ID}}")
+        volumes = docker("--context", name, "volume", "ls", "--format", "{{.Name}}").splitlines()
+        if not engine or any(volume.startswith("rca-pilot-journal-") for volume in volumes):
+            raise Blocked("RECOVERY_DOCKER_CHANGED")
+        contexts[name] = {"endpoint": host, "engine": engine}
+    if len({context["engine"] for context in contexts.values()}) != 1:
+        raise Blocked("RECOVERY_DOCKER_CHANGED")
+    return {"active": active, "contexts": contexts}
+
+
+def record_approval(prepared, receipt):
+    """Called after the operator asserts the Usage/Billing finding for this attempt."""
+    directory = prepared.root / STORAGE
+    private_directory(directory)
+    volume, hashes = original_records(directory)
+    if (
+        receipt["private_record_sha256"] != hashes
+        or receipt["recorded_journal_volume"] != volume
+        or receipt["report"]["manual_recovery_plan_eligible"] is not True
+        or receipt["report"]["api_http_dispatch_on_bound_codepath"] != "NOT_REACHED"
+        or os.path.lexists(directory / "recovery-attempt.json")
+    ):
+        raise Blocked("RECOVERY_EVIDENCE_CHANGED")
+    # Write the complete revalidated receipt alongside the approval for local auditing.
+    evidence = json.dumps(receipt, sort_keys=True, allow_nan=False).encode()
+    private_create(
+        directory / APPROVAL,
+        {
+            "schema": "pilot-recovery-1",
+            "approved_by": "workspace user",
+            "operator_uid": os.getuid(),
+            "recorded_at": time.time(),
+            "usage_attestation": {"window": USAGE_WINDOW, "no_requests_or_cost": True},
+            "pilot_binding": prepared.binding,
+            "journal_volume": volume,
+            "original_sha256": hashes,
+            "docker": docker_snapshot(),
+            "evidence_sha256": sha(evidence),
+            "evidence": json.loads(evidence),
+        },
+    )
+
+
+def validate_recovery(prepared, *, claimed=False):
+    directory = prepared.root / STORAGE
+    if not claimed and any(
+        os.path.lexists(directory / name)
+        for name in (
+            "recovery-attempt.json",
+            "recovery-dispatch.json",
+            LIVE_APPROVAL,
+            "approval.json",
+        )
+    ):
+        raise Blocked("RECOVERY_ALREADY_CLAIMED")
+    try:
+        raw = private_bytes(directory / APPROVAL)
+    except FileNotFoundError:
+        raise Blocked("RECOVERY_NOT_APPROVED") from None
+    approval = json.loads(raw)
+    volume, hashes = original_records(directory)
+    evidence = approval["evidence"]
+    if (
+        approval["schema"] != "pilot-recovery-1"
+        or approval["operator_uid"] != os.getuid()
+        or approval["usage_attestation"] != {"window": USAGE_WINDOW, "no_requests_or_cost": True}
+        or approval["pilot_binding"] != prepared.binding
+        or approval["original_sha256"] != hashes
+        or approval["journal_volume"] != volume
+        or evidence["private_record_sha256"] != hashes
+        or evidence["recorded_journal_volume"] != volume
+        or evidence["report"]["manual_recovery_plan_eligible"] is not True
+        or evidence["report"]["api_http_dispatch_on_bound_codepath"] != "NOT_REACHED"
+        or approval["evidence_sha256"]
+        != sha(json.dumps(evidence, sort_keys=True, allow_nan=False).encode())
+    ):
+        raise Blocked("RECOVERY_EVIDENCE_CHANGED")
+    if docker_snapshot() != approval["docker"]:
+        raise Blocked("RECOVERY_DOCKER_CHANGED")
+    return {**approval, "approval_sha256": sha(raw)}
+
+
+def claim_dispatch(args, controls):
+    """Check the final approval's scope and consume the dispatch gate before deployment."""
+    prepared = prepare()
+    directory = prepared.root / STORAGE
+    recovery = validate_recovery(prepared, claimed=True)
+    claim = private_read(directory / "recovery-attempt.json")
+    expected_runtime = {
+        **prepared.config["runtime"],
+        "journal_volume": recovery["journal_volume"],
+        "private_output": str(directory / "recovery-artifacts"),
+    }
+    if (
+        args.approval_file != directory / LIVE_APPROVAL
+        or args.case_directory.resolve() != prepared.case.resolve()
+        or args.provenance_file.resolve()
+        != prepared.root / "development-data/pilot-v1/private/provenance.json"
+        or args.development_root.resolve() != prepared.case.parent.resolve()
+        or args.development_manifest.resolve() != prepared.case.parent / "manifest.json"
+        or args.evaluation_mapping.resolve()
+        != prepared.root / "phase1-data/official-evaluator-private-v2/selection.json"
+        or controls != expected_runtime
+        or claim["runtime"] != controls
+        or claim["binding"] != prepared.binding
+        or claim["recovery_approval_sha256"] != recovery["approval_sha256"]
+        or claim["state"] != "CLAIMED_MANUAL_REVIEW_UNTIL_SETTLED"
+        or not re.fullmatch(r"[0-9a-f]{32}", claim["recovery_id"])
+    ):
+        raise Blocked("RECOVERY_EVIDENCE_CHANGED")
+    private_create(
+        directory / "recovery-dispatch.json",
+        {"recovery_id": claim["recovery_id"], "created": time.time()},
+    )
+    return recovery["docker"], claim["recovery_id"]
+
+
+def create_journal(volume, expected_docker, recovery_id):
+    """Create only the recorded, absent name and verify this creation owns its label."""
+    if docker_snapshot() != expected_docker:
+        raise Blocked("RECOVERY_DOCKER_CHANGED")
+    prefix = ("--context", expected_docker["active"])
+    docker(
+        *prefix,
+        "volume",
+        "create",
+        "--label",
+        "rca.pilot.journal=v1",
+        "--label",
+        "rca.pilot.recovery=" + recovery_id,
+        volume,
+    )
+    check_journal(volume, expected_docker, recovery_id)
+
+
+def check_journal(volume, expected_docker, recovery_id):
+    active = expected_docker["active"]
+    if (
+        docker("context", "show") != active
+        or json.loads(docker("context", "inspect", active))[0]["Endpoints"]["docker"]["Host"]
+        != expected_docker["contexts"][active]["endpoint"]
+        or docker("--context", active, "info", "--format", "{{.ID}}")
+        != expected_docker["contexts"][active]["engine"]
+    ):
+        raise Blocked("RECOVERY_DOCKER_CHANGED")
+    info = json.loads(docker("--context", active, "volume", "inspect", volume))[0]
+    if (
+        info.get("Name") != volume
+        or info.get("Driver") != "local"
+        or info.get("Options")
+        or info.get("Labels") != {"rca.pilot.journal": "v1", "rca.pilot.recovery": recovery_id}
+    ):
+        raise Blocked("RECOVERY_DOCKER_CHANGED")

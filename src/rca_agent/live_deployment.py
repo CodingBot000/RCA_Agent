@@ -69,6 +69,7 @@ class LiveDeployment:
         refresh_seconds,
         dns_timeout,
         family_policy,
+        recovery=None,
     ):
         profile.permit.require()
         if (
@@ -93,6 +94,7 @@ class LiveDeployment:
             dns_timeout,
         )
         self.family_policy = family_policy
+        self.recovery = recovery
         self.prefix = "rca-live-" + uuid.uuid4().hex
         self.volume = self.prefix + "-channel"
         self.lease_volume = self.prefix + "-lease"
@@ -192,16 +194,21 @@ fd=os.open('/lease',os.O_RDONLY);os.fsync(fd);os.close(fd)
                 "o=" + options,
                 volume,
             )
-        known = subprocess.run(
-            ["docker", "volume", "inspect", self.journal_volume],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        if known.returncode:
-            docker("volume", "create", "--label", "rca.pilot.journal=v1", self.journal_volume)
-        elif json.loads(known.stdout)[0].get("Labels", {}).get("rca.pilot.journal") != "v1":
-            raise ValueError("untrusted persistent volume")
+        if self.recovery is not None:
+            from rca_agent.pilot_recovery import create_journal
+
+            create_journal(self.journal_volume, *self.recovery)
+        else:
+            known = subprocess.run(
+                ["docker", "volume", "inspect", self.journal_volume],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if known.returncode:
+                docker("volume", "create", "--label", "rca.pilot.journal=v1", self.journal_volume)
+            elif json.loads(known.stdout)[0].get("Labels", {}).get("rca.pilot.journal") != "v1":
+                raise ValueError("untrusted persistent volume")
         init = self.prefix + "-journal-init"
         self.names.append(init)
         docker(
@@ -354,6 +361,10 @@ print('system_tls_verified_no_http')
 
         self.guardian = threading.Thread(target=renew, daemon=True)
         self.guardian.start()
+        if self.recovery is not None:
+            from rca_agent.pilot_recovery import check_journal
+
+            check_journal(self.journal_volume, *self.recovery)
         config = {
             "mode": "production",
             "permit": asdict(self.profile.permit),

@@ -245,6 +245,7 @@ def parser():
     p.add_argument("--session-timeout-seconds", type=float)
     p.add_argument("--address-family-policy", choices=["ipv4-only", "dual-stack"])
     p.add_argument("--private-output", type=Path)
+    p.add_argument("--recover", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--live", action="store_true")
     return p
 
@@ -254,6 +255,8 @@ def main():
     args = None
     try:
         args = parser().parse_args()
+        if args.recover and not args.live:
+            raise PilotError("LIVE_BLOCKED")
         values = {key: getattr(args, key) for key in Budget.__dataclass_fields__}
         b = Budget(**values)
         plan_data = plan(args.model, b, args.price_profile)
@@ -291,6 +294,8 @@ def main():
             )
             if any(value is None for value in required):
                 raise PilotError("LIVE_BLOCKED")
+            if (args.approval_file.name == "recovery-live-approval.json") != args.recover:
+                raise PilotError("LIVE_BLOCKED")
             from rca_agent.approval import approved_profile
             from rca_agent.docker_integration import run_session, source_hash
             from rca_agent.live_deployment import LiveDeployment
@@ -316,6 +321,11 @@ def main():
             )
             plan(args.model, profile.total_budget, args.price_profile)
             try:
+                deployment_options = {}
+                if args.recover:
+                    from rca_agent.pilot_recovery import claim_dispatch
+
+                    deployment_options["recovery"] = claim_dispatch(args, controls)
                 with LiveDeployment(
                     profile,
                     credential_fd=args.credential_fd,
@@ -324,6 +334,7 @@ def main():
                     refresh_seconds=args.dns_refresh_seconds,
                     dns_timeout=args.dns_timeout_seconds,
                     family_policy=args.address_family_policy,
+                    **deployment_options,
                 ) as deployment:
                     result = run_session(
                         "none",

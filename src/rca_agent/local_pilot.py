@@ -331,8 +331,12 @@ def command(prepared, approval, controls, fd):
         "address-family-policy": controls["family_policy"],
     }.items():
         args.extend(["--" + flag, str(value)])
-    if Path(approval).name == "recovery-live-approval.json":
-        args.append("--recover")
+    mode = {
+        "recovery-live-approval.json": "--recover",
+        "follow-up-live-approval.json": "--follow-up",
+    }.get(Path(approval).name)
+    if mode is not None:
+        args.append(mode)
     return args + ["--live"]
 
 
@@ -517,19 +521,27 @@ def unused_recovery_approval(directory):
     )
 
 
-def run(prepared, *, recover=False):
+def run(prepared, *, recover=False, follow_up=False):
     require_terminal()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     base = prepared.root / "pilot-private-results"
     private_directory(base)
     directory = prepared.root / STORAGE
     private_directory(directory)
-    with owner_lock(directory):
-        attempt = directory / ("recovery-attempt.json" if recover else "attempt.json")
-        if recover:
-            from rca_agent.pilot_recovery import validate_recovery
+    prefix = "follow-up-" if follow_up else "recovery-" if recover else ""
+    validate = None
+    if follow_up:
+        from rca_agent.pilot_follow_up import validate_follow_up
 
-            recovery = validate_recovery(prepared)
+        validate = validate_follow_up
+    elif recover:
+        from rca_agent.pilot_recovery import validate_recovery
+
+        validate = validate_recovery
+    with owner_lock(directory):
+        attempt = directory / (prefix + "attempt.json")
+        if validate is not None:
+            authorization = validate(prepared)
         elif os.path.lexists(attempt) or os.path.lexists(directory / "approval.json"):
             if unused_recovery_approval(directory):
                 from rca_agent.pilot_recovery import validate_recovery
@@ -543,6 +555,8 @@ def run(prepared, *, recover=False):
         )
         if probe["status"] != "PASS":
             raise Blocked("WAN_TLS_BLOCKED")
+        if follow_up:
+            print("수정된 코드로 같은 개발 사례를 1회 검증합니다. 이전 journal은 보존됩니다.")
         print(notice(prepared))
         try:
             consent = input(CONFIRM + ": ")
@@ -552,14 +566,14 @@ def run(prepared, *, recover=False):
             raise Blocked("FINAL_CONSENT_NOT_GIVEN")
         if prepare(prepared.root).binding != prepared.binding:
             raise Blocked("INPUT_CHANGED")
-        if recover and validate_recovery(prepared) != recovery:
+        if validate is not None and validate(prepared) != authorization:
             raise Blocked("RECOVERY_EVIDENCE_CHANGED")
-        output = directory / ("recovery-artifacts" if recover else "artifacts")
+        output = directory / (prefix + "artifacts")
         private_directory(output)
         controls = {
             **r,
-            "journal_volume": recovery["journal_volume"]
-            if recover
+            "journal_volume": authorization["journal_volume"]
+            if validate is not None
             else "rca-pilot-journal-" + uuid.uuid4().hex,
             "private_output": str(output),
         }
@@ -570,11 +584,12 @@ def run(prepared, *, recover=False):
             "runtime": controls,
             "created": time.time(),
         }
-        if recover:
+        if validate is not None:
             claim["recovery_id"] = uuid.uuid4().hex
-            claim["recovery_approval_sha256"] = recovery["approval_sha256"]
+            claim["recovery_approval_sha256"] = authorization["approval_sha256"]
         private_create(attempt, claim)
-        approval = directory / ("recovery-live-approval.json" if recover else "approval.json")
+        approval = directory / (prefix + "live-approval.json" if prefix else "approval.json")
+        outcome = directory / (prefix + "outcome.json")
         raw = None
         created = False
         try:
@@ -593,10 +608,20 @@ def run(prepared, *, recover=False):
             if prepare(prepared.root).binding != prepared.binding:
                 raise Blocked("INPUT_CHANGED")
             result = invoke(prepared, approval, controls, raw)
-            private_create(
-                directory / ("recovery-outcome.json" if recover else "outcome.json"), result
-            )
+            private_create(outcome, result)
             return result
+        except (Exception, KeyboardInterrupt):
+            if follow_up and not os.path.lexists(outcome):
+                private_create(
+                    outcome,
+                    {
+                        "status": "FAILED",
+                        "failure_type": "MANUAL_REVIEW_REQUIRED",
+                        "actual_cost_usd": None,
+                        "billing_status": "UNRECONCILED",
+                    },
+                )
+            raise
         finally:
             if raw is not None:
                 raw[:] = b"\0" * len(raw)
@@ -718,18 +743,47 @@ def main():
         action="store_true",
         help="use the one-shot recovery approval and require final terminal consent",
     )
+    modes.add_argument(
+        "--follow-up", action="store_true", help="run the prepared developer follow-up"
+    )
+    modes.add_argument(
+        "--follow-up-status", action="store_true", help="read the follow-up without retrying"
+    )
+    modes.add_argument(
+        "--prepare-follow-up",
+        action="store_true",
+        help="record the operator-requested follow-up without starting it",
+    )
     try:
         args = parser.parse_args()
         if args.status:
             print(json.dumps(status(), sort_keys=True))
             return
-        if args.run or args.recover:
+        if args.follow_up_status:
+            from rca_agent.pilot_follow_up import follow_up_status
+
+            print(json.dumps(follow_up_status(ROOT), sort_keys=True))
+            return
+        execute = args.run or args.recover or args.follow_up
+        if execute:
             require_terminal()  # Fail before any local approval files or WAN connections.
         prepared = prepare()
-        if not (args.run or args.recover) and os.path.lexists(ROOT / STORAGE / "attempt.json"):
+        if args.prepare_follow_up:
+            from rca_agent.pilot_follow_up import APPROVAL, record_follow_up, validate_follow_up
+
+            directory = ROOT / STORAGE
+            private_directory(ROOT / "pilot-private-results")
+            private_directory(directory)
+            with owner_lock(directory):
+                if not os.path.lexists(directory / APPROVAL):
+                    record_follow_up(prepared)
+                validate_follow_up(prepared)
+            print(json.dumps({"status": "FOLLOW_UP_READY", "live": "AWAITING_TERMINAL_CONSENT"}))
+            return
+        if not execute and os.path.lexists(ROOT / STORAGE / "attempt.json"):
             raise Blocked("EXISTING_ATTEMPT_MANUAL_REVIEW")
-        if args.run or args.recover:
-            result = run(prepared, recover=args.recover)
+        if execute:
+            result = run(prepared, recover=args.recover, follow_up=args.follow_up)
         else:
             result = {
                 "status": "READY_OFFLINE",
@@ -742,7 +796,7 @@ def main():
                 "original_case_disjoint": True,
             }
         print(json.dumps(result, sort_keys=True))
-        if result["status"] != "ANALYSIS_SUCCEEDED" and (args.run or args.recover):
+        if result["status"] != "ANALYSIS_SUCCEEDED" and execute:
             raise SystemExit(2)
     except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - never print credential or private exception detail
         codes = {
@@ -774,6 +828,9 @@ def main():
             "RECOVERY_DOCKER_CHANGED",
             "RECOVERY_MODE_REQUIRED",
             "FINAL_CONSENT_NOT_GIVEN",
+            "FOLLOW_UP_ALREADY_CLAIMED",
+            "FOLLOW_UP_NOT_PREPARED",
+            "FOLLOW_UP_EVIDENCE_CHANGED",
         }
         reason = (
             str(exc)

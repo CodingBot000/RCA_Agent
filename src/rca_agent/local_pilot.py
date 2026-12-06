@@ -335,6 +335,7 @@ def command(prepared, approval, controls, fd):
         "recovery-live-approval.json": "--recover",
         "follow-up-live-approval.json": "--follow-up",
         "seeded-live-approval.json": "--seeded",
+        "three-signals-live-approval.json": "--three-signals",
     }.get(Path(approval).name)
     if mode is not None:
         args.append(mode)
@@ -522,20 +523,23 @@ def unused_recovery_approval(directory):
     )
 
 
-def run(prepared, *, recover=False, follow_up=False, seeded=False):
+def run(prepared, *, recover=False, follow_up=False, seeded=False, three_signals=False):
     require_terminal()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     base = prepared.root / "pilot-private-results"
     private_directory(base)
     directory = prepared.root / STORAGE
     private_directory(directory)
-    prefix = "seeded-" if seeded else "follow-up-" if follow_up else "recovery-" if recover else ""
+    prefix = "recovery-" if recover else ""
     validate = None
-    if seeded or follow_up:
+    if seeded or follow_up or three_signals:
+        from rca_agent.pilot_follow_up import prefix as trial_prefix
         from rca_agent.pilot_follow_up import validate_follow_up
 
+        prefix = trial_prefix(seeded, three_signals)
+
         def validate(current):
-            return validate_follow_up(current, seeded=seeded)
+            return validate_follow_up(current, seeded=seeded, three_signals=three_signals)
     elif recover:
         from rca_agent.pilot_recovery import validate_recovery
 
@@ -557,7 +561,9 @@ def run(prepared, *, recover=False, follow_up=False, seeded=False):
         )
         if probe["status"] != "PASS":
             raise Blocked("WAN_TLS_BLOCKED")
-        if seeded:
+        if three_signals:
+            print("Metrics·Logs·Traces를 각 한 번 조회한 뒤 가설 요청을 1회 실행합니다.")
+        elif seeded:
             print("첫 모델 호출 전에 사례 범위 안의 Metrics 한 행을 조회해 증거로 전달합니다.")
         elif follow_up:
             print("수정된 코드로 같은 개발 사례를 1회 검증합니다. 이전 journal은 보존됩니다.")
@@ -615,7 +621,7 @@ def run(prepared, *, recover=False, follow_up=False, seeded=False):
             private_create(outcome, result)
             return result
         except (Exception, KeyboardInterrupt):
-            if (follow_up or seeded) and not os.path.lexists(outcome):
+            if (follow_up or seeded or three_signals) and not os.path.lexists(outcome):
                 private_create(
                     outcome,
                     {
@@ -767,37 +773,66 @@ def main():
     modes.add_argument(
         "--prepare-seeded", action="store_true", help="prepare the seeded trial without starting it"
     )
+    modes.add_argument(
+        "--three-signals", action="store_true", help="run the prepared three-signal trial"
+    )
+    modes.add_argument(
+        "--three-signals-status", action="store_true", help="read the three-signal trial"
+    )
+    modes.add_argument(
+        "--prepare-three-signals", action="store_true", help="prepare the three-signal trial"
+    )
     try:
         args = parser.parse_args()
         if args.status:
             print(json.dumps(status(), sort_keys=True))
             return
-        if args.follow_up_status or args.seeded_status:
+        if args.follow_up_status or args.seeded_status or args.three_signals_status:
             from rca_agent.pilot_follow_up import follow_up_status
 
-            print(json.dumps(follow_up_status(ROOT, seeded=args.seeded_status), sort_keys=True))
+            print(
+                json.dumps(
+                    follow_up_status(
+                        ROOT,
+                        seeded=args.seeded_status,
+                        three_signals=args.three_signals_status,
+                    ),
+                    sort_keys=True,
+                )
+            )
             return
-        execute = args.run or args.recover or args.follow_up or args.seeded
+        execute = args.run or args.recover or args.follow_up or args.seeded or args.three_signals
         if execute:
             require_terminal()  # Fail before any local approval files or WAN connections.
         prepared = prepare()
-        if args.prepare_follow_up or args.prepare_seeded:
+        if args.prepare_follow_up or args.prepare_seeded or args.prepare_three_signals:
             from rca_agent.pilot_follow_up import prefix, record_follow_up, validate_follow_up
 
             directory = ROOT / STORAGE
             private_directory(ROOT / "pilot-private-results")
             private_directory(directory)
             with owner_lock(directory):
-                if not os.path.lexists(directory / (prefix(args.prepare_seeded) + "approval.json")):
-                    record_follow_up(prepared, seeded=args.prepare_seeded)
-                validate_follow_up(prepared, seeded=args.prepare_seeded)
+                p = prefix(args.prepare_seeded, args.prepare_three_signals)
+                if not os.path.lexists(directory / (p + "approval.json")):
+                    record_follow_up(
+                        prepared,
+                        seeded=args.prepare_seeded,
+                        three_signals=args.prepare_three_signals,
+                    )
+                validate_follow_up(
+                    prepared, seeded=args.prepare_seeded, three_signals=args.prepare_three_signals
+                )
             print(json.dumps({"status": "FOLLOW_UP_READY", "live": "AWAITING_TERMINAL_CONSENT"}))
             return
         if not execute and os.path.lexists(ROOT / STORAGE / "attempt.json"):
             raise Blocked("EXISTING_ATTEMPT_MANUAL_REVIEW")
         if execute:
             result = run(
-                prepared, recover=args.recover, follow_up=args.follow_up, seeded=args.seeded
+                prepared,
+                recover=args.recover,
+                follow_up=args.follow_up,
+                seeded=args.seeded,
+                three_signals=args.three_signals,
             )
         else:
             result = {

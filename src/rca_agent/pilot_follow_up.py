@@ -18,7 +18,7 @@ from rca_agent.local_pilot import (
     private_create,
     private_read,
 )
-from rca_agent.pilot_recovery import docker_snapshot, sha
+from rca_agent.pilot_recovery import docker_snapshot, retained_journals, sha
 
 APPROVAL = "follow-up-approval.json"
 RECORDS = (
@@ -31,8 +31,8 @@ RECORDS = (
 CLAIMS = ("attempt.json", "dispatch.json", "live-approval.json", "outcome.json")
 
 
-def prefix(seeded):
-    return "seeded-" if seeded else "follow-up-"
+def prefix(seeded=False, three_signals=False):
+    return "three-signals-" if three_signals else "seeded-" if seeded else "follow-up-"
 
 
 def journal_rows(volume, context, claim_id):
@@ -140,7 +140,8 @@ def prior_evidence(prepared, *, additional_volume=None):
         or artifact["request"]["payload"]["context"]["case_id"] != prepared.case.name
     ):
         raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
-    snapshot = docker_snapshot((old_volume, additional_volume) if additional_volume else old_volume)
+    retained = retained_journals(additional_volume)
+    snapshot = docker_snapshot(tuple(sorted({old_volume} | retained)) if retained else old_volume)
     rows = journal_rows(old_volume, snapshot["active"], dispatch["recovery_id"])
     if len(rows) != 2 or any(
         row["state"] != "COMPLETED"
@@ -166,34 +167,36 @@ def prior_evidence(prepared, *, additional_volume=None):
     }
 
 
-def seeded_evidence(prepared):
+def completed_trial_evidence(prepared, mode, *, additional_volumes=()):
+    """Bind a consumed follow-up and its earlier journals to a fresh trial."""
     directory = prepared.root / STORAGE
-    names = (
-        APPROVAL,
-        "follow-up-attempt.json",
-        "follow-up-dispatch.json",
-        "follow-up-outcome.json",
+    names = tuple(
+        f"{mode}-{suffix}.json" for suffix in ("approval", "attempt", "dispatch", "outcome")
     )
     files = {name: private_bytes(directory / name) for name in names}
     previous, attempt, dispatch, outcome = (json.loads(files[name]) for name in names)
     volume = attempt["runtime"]["journal_volume"]
     if (
-        previous["schema"] != "pilot-follow-up-1"
+        previous["schema"] != f"pilot-{mode}-1"
         or previous["journal_volume"] != volume
-        or attempt["recovery_approval_sha256"] != sha(files[APPROVAL])
+        or attempt["recovery_approval_sha256"] != sha(files[names[0]])
         or attempt["binding"] != previous["pilot_binding"]
         or attempt["state"] != "CLAIMED_MANUAL_REVIEW_UNTIL_SETTLED"
         or attempt["recovery_id"] != dispatch["recovery_id"]
         or outcome.get("status") != "ANALYSIS_FAILED"
         or outcome.get("failure_type") != "no_new_evidence"
-        or outcome.get("tool_calls") != 0
+        or outcome.get("tool_calls") != (1 if mode == "seeded" else 0)
         or outcome.get("usage_status") != "CONFIRMED"
     ):
         raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
-    earlier = prior_evidence(prepared, additional_volume=volume)
-    if volume == earlier["retained_volume"] or any(
-        previous.get(k) != v for k, v in earlier.items()
-    ):
+    volumes = (*additional_volumes, volume)
+    earlier = (
+        completed_trial_evidence(prepared, "follow-up", additional_volumes=volumes)
+        if mode == "seeded"
+        else prior_evidence(prepared, additional_volume=volumes)
+    )
+    retained = earlier.get("retained_volumes", [earlier["retained_volume"]])
+    if volume in retained or any(previous.get(k) != v for k, v in earlier.items()):
         raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
     rows = journal_rows(volume, earlier["docker"]["active"], attempt["recovery_id"])
     if (
@@ -215,40 +218,51 @@ def seeded_evidence(prepared):
         != Decimal(usage["confirmed_token_cost_upper_usd"])
     ):
         raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
-    artifacts = list((directory / "follow-up-artifacts").glob("*.json"))
+    artifacts = list((directory / f"{mode}-artifacts").glob("*.json"))
     if len(artifacts) != 1:
         raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
+    label = mode.replace("-", "_")
     return {
         **earlier,
-        "retained_volumes": sorted((earlier["retained_volume"], volume)),
-        "follow_up_records": {name: sha(data) for name, data in files.items()},
-        "follow_up_artifact": sha(private_bytes(artifacts[0])),
-        "follow_up_journal": sha(json.dumps(rows, sort_keys=True, allow_nan=False).encode()),
+        "retained_volumes": sorted((*retained, volume)),
+        f"{label}_records": {name: sha(data) for name, data in files.items()},
+        f"{label}_artifact": sha(private_bytes(artifacts[0])),
+        f"{label}_journal": sha(json.dumps(rows, sort_keys=True, allow_nan=False).encode()),
     }
 
 
-def record_follow_up(prepared, *, seeded=False):
+def seeded_evidence(prepared):
+    return completed_trial_evidence(prepared, "follow-up")
+
+
+def approval_evidence(prepared, seeded, three_signals):
+    if three_signals:
+        return completed_trial_evidence(prepared, "seeded")
+    return seeded_evidence(prepared) if seeded else prior_evidence(prepared)
+
+
+def record_follow_up(prepared, *, seeded=False, three_signals=False):
     """Record preparation explicitly requested by the operator, before terminal consent."""
     directory = prepared.root / STORAGE
-    mode = prefix(seeded)
+    mode = prefix(seeded, three_signals)
     if any(os.path.lexists(directory / (mode + name)) for name in CLAIMS):
         raise Blocked("FOLLOW_UP_ALREADY_CLAIMED")
     private_create(
         directory / (mode + "approval.json"),
         {
-            "schema": "pilot-seeded-1" if seeded else "pilot-follow-up-1",
+            "schema": f"pilot-{mode}1",
             "operator_uid": os.getuid(),
             "recorded_at": time.time(),
             "pilot_binding": prepared.binding,
             "journal_volume": "rca-pilot-journal-" + uuid.uuid4().hex,
-            **(seeded_evidence(prepared) if seeded else prior_evidence(prepared)),
+            **approval_evidence(prepared, seeded, three_signals),
         },
     )
 
 
-def validate_follow_up(prepared, *, claimed=False, seeded=False):
+def validate_follow_up(prepared, *, claimed=False, seeded=False, three_signals=False):
     directory = prepared.root / STORAGE
-    mode = prefix(seeded)
+    mode = prefix(seeded, three_signals)
     if not claimed and any(os.path.lexists(directory / (mode + name)) for name in CLAIMS):
         raise Blocked("FOLLOW_UP_ALREADY_CLAIMED")
     try:
@@ -257,7 +271,7 @@ def validate_follow_up(prepared, *, claimed=False, seeded=False):
         raise Blocked("FOLLOW_UP_NOT_PREPARED") from None
     approval = json.loads(raw)
     if (
-        approval["schema"] != ("pilot-seeded-1" if seeded else "pilot-follow-up-1")
+        approval["schema"] != f"pilot-{mode}1"
         or approval["operator_uid"] != os.getuid()
         or approval["pilot_binding"] != prepared.binding
         or not re.fullmatch(r"rca-pilot-journal-[0-9a-f]{32}", approval["journal_volume"])
@@ -265,17 +279,17 @@ def validate_follow_up(prepared, *, claimed=False, seeded=False):
         in approval.get("retained_volumes", [approval["retained_volume"]])
     ):
         raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
-    evidence = seeded_evidence(prepared) if seeded else prior_evidence(prepared)
+    evidence = approval_evidence(prepared, seeded, three_signals)
     if any(approval.get(key) != value for key, value in evidence.items()):
         raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
     return {**approval, "approval_sha256": sha(raw)}
 
 
-def follow_up_status(root, *, seeded=False):
+def follow_up_status(root, *, seeded=False, three_signals=False):
     directory = root / STORAGE
-    mode = prefix(seeded)
+    mode = prefix(seeded, three_signals)
     if not os.path.lexists(directory / (mode + "attempt.json")):
-        validate_follow_up(prepare(root), seeded=seeded)
+        validate_follow_up(prepare(root), seeded=seeded, three_signals=three_signals)
         return {"status": "FOLLOW_UP_READY", "live": "AWAITING_TERMINAL_CONSENT", "journal": None}
     attempt = private_read(directory / (mode + "attempt.json"))
     result = {

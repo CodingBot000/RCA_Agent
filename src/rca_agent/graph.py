@@ -88,6 +88,12 @@ def initial_metric_query(context: CaseContext) -> dict:
     }
 
 
+def initial_signal_queries(context: CaseContext, max_records: int) -> tuple[dict, ...]:
+    metric = {**initial_metric_query(context), "limit": max_records}
+    shared = {k: v for k, v in metric.items() if k not in {"kind", "indicator"}}
+    return metric, {"kind": "logs", **shared}, {"kind": "traces", **shared}
+
+
 @dataclass(frozen=True)
 class Observation:
     case_id: str
@@ -169,6 +175,7 @@ def run_agent(
     observation_limits: ObservationLimits,
     *,
     seed_metrics: bool = False,
+    three_signals: bool = False,
 ) -> dict[str, Any]:
     """No network/model calls; reasoning and tools are supplied by the caller."""
     if (
@@ -313,6 +320,21 @@ def run_agent(
             result["failure"] = "seed_evidence_unavailable"
         return result
 
+    def collect_signals(s: State):
+        requests = initial_signal_queries(context, observation_limits.max_records)
+        if limits.max_tool_calls < len(requests):
+            return {"failure": "tool_call_limit"}
+        state = s
+        updates = {}
+        for request in requests:
+            updates = execute_query(state, request, state["iterations"])
+            if updates["failure"]:
+                return updates
+            if not updates["history"][-1].get("observation"):
+                return {**updates, "failure": "seed_evidence_unavailable"}
+            state = {**state, **updates}
+        return updates
+
     def investigation(s: State):
         if s["iterations"] >= limits.max_iterations:
             return {"failure": "iteration_limit"}
@@ -435,7 +457,13 @@ def run_agent(
         ("failure", failure),
     ):
         graph.add_node(name, node)
-    if seed_metrics:
+    if three_signals:
+        graph.add_node("collect_signals", collect_signals)
+        graph.add_edge(START, "collect_signals")
+        graph.add_conditional_edges(
+            "collect_signals", lambda s: "failure" if s["failure"] else "hypothesis"
+        )
+    elif seed_metrics:
         graph.add_node("seed", seed)
         graph.add_edge(START, "seed")
         graph.add_conditional_edges(
@@ -452,6 +480,7 @@ def run_agent(
         lambda s: (
             "investigation"
             if s["failure"]
+            and not three_signals
             and s["iterations"] < limits.max_iterations
             and s["calls"] < limits.max_tool_calls
             else ("failure" if s["failure"] else "ranking")

@@ -238,6 +238,88 @@ def test_seeded_empty_query_stops_before_any_model_call(tools, monkeypatch):
     assert state["model_metadata"]["calls"] == 0
 
 
+def test_three_signal_trial_sends_every_observation_in_one_model_call(tools):
+    from dataclasses import asdict
+
+    from rca_agent.docker_integration import validate_three_signals
+    from rca_agent.ipc_protocol import IPCError
+
+    class ThreeSignalProvider(FakeProvider):
+        def complete(self, request):
+            payload = request.payload()
+            self.payloads.append(payload)
+            assert payload["phase"] == "hypothesize"
+            assert [obs["source"] for obs in payload["observations"]] == [
+                "metrics",
+                "logs",
+                "traces",
+            ]
+            ctx = asdict(CaseContext.from_tools(tools))
+            validate_three_signals({"payload": payload}, ctx, 2)
+            with pytest.raises(IPCError, match="three initial observations"):
+                validate_three_signals(
+                    {"payload": {**payload, "observations": payload["observations"][:2]}}, ctx, 2
+                )
+            evidence = []
+            claims = []
+            for obs, field in zip(
+                payload["observations"], ("api_cpu", "message", "duration"), strict=True
+            ):
+                evidence.append(obs["evidence_id"])
+                claims.append(
+                    {
+                        "evidence_id": obs["evidence_id"],
+                        "record_index": 0,
+                        "field": field,
+                        "value": obs["records"][0][field],
+                    }
+                )
+            hypothesis = {
+                "candidate": "api_cpu",
+                "explanation": "fixture",
+                "evidence_ids": evidence,
+                "claims": claims,
+            }
+            return ProviderResult(json.dumps({"hypotheses": [hypothesis]}), usage())
+
+    p = ThreeSignalProvider([], 20)
+    state = run_agent(
+        tools,
+        LLMReasoner(make_broker(p, max_tool_calls=3)),
+        Limits(3, 2),
+        ObservationLimits(2, 12000),
+        three_signals=True,
+    )
+    assert state["result"] is not None
+    assert state["calls"] == 3 and state["iterations"] == 0
+    assert len(p.payloads) == 1
+
+
+@pytest.mark.parametrize(
+    "limit,expected,calls", [(2, "tool_call_limit", 0), (3, "seed_evidence_unavailable", 2)]
+)
+def test_three_signal_trial_stops_before_model_when_evidence_or_budget_is_missing(
+    tools,
+    monkeypatch,
+    limit,
+    expected,
+    calls,
+):
+    from rca_agent.telemetry import QueryResponse
+
+    monkeypatch.setattr(tools, "query_logs", lambda **kwargs: QueryResponse("empty", "safe-call"))
+    p = FakeProvider([], 20)
+    state = run_agent(
+        tools,
+        LLMReasoner(make_broker(p, max_tool_calls=3)),
+        Limits(limit, 2),
+        ObservationLimits(2, 12000),
+        three_signals=True,
+    )
+    assert state["failure"] == expected and state["calls"] == calls
+    assert state["model_metadata"]["calls"] == 0 and not p.payloads
+
+
 def test_graph_rejects_limits_above_broker_budget(tools):
     r = LLMReasoner(make_broker(FakeProvider([], 20)))
     state = run_agent(tools, r, Limits(3, 2), ObservationLimits(1, 1000))

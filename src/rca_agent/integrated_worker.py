@@ -406,6 +406,7 @@ def agent(config):
         if config.get("live_mode")
         else ObservationLimits(1, 12000 if len(config.get("signals", [])) > 1 else 4000),
         seed_metrics=config.get("seed_metrics") is True,
+        three_signals=config.get("three_signals") is True,
     )
     observed = sorted(
         {

@@ -213,6 +213,43 @@ def test_seeded_trial_preserves_both_completed_paid_journals(trial, monkeypatch)
     assert set(approval["retained_volumes"]) == {first_volume, second_volume}
     assert approval["journal_volume"] not in approval["retained_volumes"]
     assert seen == [first_volume, second_volume, first_volume, second_volume]
+    third_volume = approval["journal_volume"]
+    local.private_create(
+        directory / "seeded-attempt.json",
+        {
+            "runtime": {"journal_volume": third_volume},
+            "binding": prepared.binding,
+            "state": "CLAIMED_MANUAL_REVIEW_UNTIL_SETTLED",
+            "recovery_id": "seeded-test-id",
+            "recovery_approval_sha256": approval["approval_sha256"],
+        },
+    )
+    local.private_create(directory / "seeded-dispatch.json", {"recovery_id": "seeded-test-id"})
+    local.private_create(
+        directory / "seeded-outcome.json",
+        {
+            **local.private_read(directory / "follow-up-outcome.json"),
+            "tool_calls": 1,
+        },
+    )
+    local.private_directory(directory / "seeded-artifacts")
+    local.private_create(
+        directory / "seeded-artifacts/result.json", {"history": [{}], "result": None}
+    )
+    original_snapshot = snapshot
+
+    def with_third(retained):
+        if third_volume not in retained:
+            return original_snapshot(retained)
+        assert set(retained) == {first_volume, second_volume, third_volume}
+        return previous["docker"]
+
+    monkeypatch.setattr(follow_up, "docker_snapshot", with_third)
+    follow_up.record_follow_up(prepared, three_signals=True)
+    three = follow_up.validate_follow_up(prepared, three_signals=True)
+    assert set(three["retained_volumes"]) == {first_volume, second_volume, third_volume}
+    assert three["journal_volume"] not in three["retained_volumes"]
+    assert local.private_read(directory / "seeded-approval.json")["journal_volume"] == third_volume
     second_rows[0]["state"] = "MANUAL_REVIEW"
     with pytest.raises(local.Blocked, match="FOLLOW_UP_EVIDENCE_CHANGED"):
-        follow_up.validate_follow_up(prepared, seeded=True)
+        follow_up.validate_follow_up(prepared, three_signals=True)

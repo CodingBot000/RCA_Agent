@@ -110,16 +110,19 @@ class MockAPI:
             indicator = ctx["candidates"][0]
             service = next(s for s in ctx["services"] if indicator.startswith(s + "_"))
             seen = {item["source"] for item in data["observations"]}
-            kind = next((signal for signal in self.signals if signal not in seen), "metrics")
-            query = {
-                "kind": kind,
-                "service": service,
-                "start": ctx["start"],
-                "end": ctx["end"],
-                "limit": 1,
-            }
-            if kind == "metrics":
-                query["indicator"] = indicator
+            kind = next((signal for signal in self.signals if signal not in seen), None)
+            if kind is None:
+                query = {"kind": "finish"}
+            else:
+                query = {
+                    "kind": kind,
+                    "service": service,
+                    "start": ctx["start"],
+                    "end": ctx["end"],
+                    "limit": 1,
+                }
+                if kind == "metrics":
+                    query["indicator"] = indicator
             content = {"query": query}
         else:
             observations = data["observations"]
@@ -402,6 +405,7 @@ def agent(config):
         ObservationLimits(**config["observation_limits"])
         if config.get("live_mode")
         else ObservationLimits(1, 12000 if len(config.get("signals", [])) > 1 else 4000),
+        seed_metrics=config.get("seed_metrics") is True,
     )
     observed = sorted(
         {

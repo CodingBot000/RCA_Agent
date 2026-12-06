@@ -334,6 +334,7 @@ def command(prepared, approval, controls, fd):
     mode = {
         "recovery-live-approval.json": "--recover",
         "follow-up-live-approval.json": "--follow-up",
+        "seeded-live-approval.json": "--seeded",
     }.get(Path(approval).name)
     if mode is not None:
         args.append(mode)
@@ -521,19 +522,20 @@ def unused_recovery_approval(directory):
     )
 
 
-def run(prepared, *, recover=False, follow_up=False):
+def run(prepared, *, recover=False, follow_up=False, seeded=False):
     require_terminal()
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     base = prepared.root / "pilot-private-results"
     private_directory(base)
     directory = prepared.root / STORAGE
     private_directory(directory)
-    prefix = "follow-up-" if follow_up else "recovery-" if recover else ""
+    prefix = "seeded-" if seeded else "follow-up-" if follow_up else "recovery-" if recover else ""
     validate = None
-    if follow_up:
+    if seeded or follow_up:
         from rca_agent.pilot_follow_up import validate_follow_up
 
-        validate = validate_follow_up
+        def validate(current):
+            return validate_follow_up(current, seeded=seeded)
     elif recover:
         from rca_agent.pilot_recovery import validate_recovery
 
@@ -555,7 +557,9 @@ def run(prepared, *, recover=False, follow_up=False):
         )
         if probe["status"] != "PASS":
             raise Blocked("WAN_TLS_BLOCKED")
-        if follow_up:
+        if seeded:
+            print("첫 모델 호출 전에 사례 범위 안의 Metrics 한 행을 조회해 증거로 전달합니다.")
+        elif follow_up:
             print("수정된 코드로 같은 개발 사례를 1회 검증합니다. 이전 journal은 보존됩니다.")
         print(notice(prepared))
         try:
@@ -611,7 +615,7 @@ def run(prepared, *, recover=False, follow_up=False):
             private_create(outcome, result)
             return result
         except (Exception, KeyboardInterrupt):
-            if follow_up and not os.path.lexists(outcome):
+            if (follow_up or seeded) and not os.path.lexists(outcome):
                 private_create(
                     outcome,
                     {
@@ -754,36 +758,47 @@ def main():
         action="store_true",
         help="record the operator-requested follow-up without starting it",
     )
+    modes.add_argument(
+        "--seeded", action="store_true", help="run the prepared trial with initial Metrics evidence"
+    )
+    modes.add_argument(
+        "--seeded-status", action="store_true", help="read the seeded trial without retrying"
+    )
+    modes.add_argument(
+        "--prepare-seeded", action="store_true", help="prepare the seeded trial without starting it"
+    )
     try:
         args = parser.parse_args()
         if args.status:
             print(json.dumps(status(), sort_keys=True))
             return
-        if args.follow_up_status:
+        if args.follow_up_status or args.seeded_status:
             from rca_agent.pilot_follow_up import follow_up_status
 
-            print(json.dumps(follow_up_status(ROOT), sort_keys=True))
+            print(json.dumps(follow_up_status(ROOT, seeded=args.seeded_status), sort_keys=True))
             return
-        execute = args.run or args.recover or args.follow_up
+        execute = args.run or args.recover or args.follow_up or args.seeded
         if execute:
             require_terminal()  # Fail before any local approval files or WAN connections.
         prepared = prepare()
-        if args.prepare_follow_up:
-            from rca_agent.pilot_follow_up import APPROVAL, record_follow_up, validate_follow_up
+        if args.prepare_follow_up or args.prepare_seeded:
+            from rca_agent.pilot_follow_up import prefix, record_follow_up, validate_follow_up
 
             directory = ROOT / STORAGE
             private_directory(ROOT / "pilot-private-results")
             private_directory(directory)
             with owner_lock(directory):
-                if not os.path.lexists(directory / APPROVAL):
-                    record_follow_up(prepared)
-                validate_follow_up(prepared)
+                if not os.path.lexists(directory / (prefix(args.prepare_seeded) + "approval.json")):
+                    record_follow_up(prepared, seeded=args.prepare_seeded)
+                validate_follow_up(prepared, seeded=args.prepare_seeded)
             print(json.dumps({"status": "FOLLOW_UP_READY", "live": "AWAITING_TERMINAL_CONSENT"}))
             return
         if not execute and os.path.lexists(ROOT / STORAGE / "attempt.json"):
             raise Blocked("EXISTING_ATTEMPT_MANUAL_REVIEW")
         if execute:
-            result = run(prepared, recover=args.recover, follow_up=args.follow_up)
+            result = run(
+                prepared, recover=args.recover, follow_up=args.follow_up, seeded=args.seeded
+            )
         else:
             result = {
                 "status": "READY_OFFLINE",

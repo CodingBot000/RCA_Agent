@@ -172,6 +172,72 @@ def test_investigation_with_new_observation_can_reach_provider():
     assert len(p.payloads) == 2
 
 
+def test_seeded_first_model_input_contains_one_valid_case_row(tools):
+    class SeededProvider(FakeProvider):
+        def complete(self, request):
+            data = request.payload()
+            self.payloads.append(data)
+            assert len(data["observations"]) == 1
+            obs = data["observations"][0]
+            assert obs["case_id"] == tools.task.case_id and obs["source"] == "metrics"
+            assert len(obs["records"]) == 1 and obs["arguments"]["limit"] == 1
+            assert (
+                obs["arguments"]["service"] == "api" and obs["arguments"]["indicator"] == "api_cpu"
+            )
+            ctx = data["context"]
+            assert (obs["arguments"]["start"], obs["arguments"]["end"]) == (
+                ctx["start"],
+                ctx["end"],
+            )
+            if data["phase"] == "investigate":
+                return ProviderResult('{"kind":"finish"}', usage())
+            hypothesis = {
+                "candidate": "api_cpu",
+                "explanation": "fixture",
+                "evidence_ids": [obs["evidence_id"]],
+                "claims": [
+                    {
+                        "evidence_id": obs["evidence_id"],
+                        "record_index": 0,
+                        "field": "api_cpu",
+                        "value": obs["records"][0]["api_cpu"],
+                    }
+                ],
+            }
+            return ProviderResult(json.dumps({"hypotheses": [hypothesis]}), usage())
+
+    p = SeededProvider([], 20)
+    state = run_agent(
+        tools,
+        LLMReasoner(make_broker(p)),
+        Limits(1, 2),
+        ObservationLimits(5, 12000),
+        seed_metrics=True,
+    )
+    assert state["result"] is not None
+    assert state["calls"] == state["iterations"] == 1
+    assert [data["phase"] for data in p.payloads] == ["investigate", "hypothesize"]
+
+
+def test_seeded_empty_query_stops_before_any_model_call(tools, monkeypatch):
+    from rca_agent.telemetry import QueryResponse
+
+    monkeypatch.setattr(
+        tools, "query_metrics", lambda **kwargs: QueryResponse("empty", "test-call")
+    )
+    p = FakeProvider([], 20)
+    state = run_agent(
+        tools,
+        LLMReasoner(make_broker(p)),
+        Limits(2, 2),
+        ObservationLimits(5, 12000),
+        seed_metrics=True,
+    )
+    assert state["failure"] == "seed_evidence_unavailable"
+    assert state["calls"] == 1 and state["iterations"] == 0
+    assert state["model_metadata"]["calls"] == 0
+
+
 def test_graph_rejects_limits_above_broker_budget(tools):
     r = LLMReasoner(make_broker(FakeProvider([], 20)))
     state = run_agent(tools, r, Limits(3, 2), ObservationLimits(1, 1000))

@@ -158,3 +158,61 @@ def test_follow_up_stopped_after_consent_records_a_safe_failure(trial, monkeypat
     }
     assert (directory / "follow-up-attempt.json").exists()
     assert not (directory / "follow-up-live-approval.json").exists()
+
+
+def test_seeded_trial_preserves_both_completed_paid_journals(trial, monkeypatch):
+    prepared, directory, first_volume, _, first_rows = trial
+    follow_up.record_follow_up(prepared)
+    previous = follow_up.validate_follow_up(prepared)
+    second_volume = previous["journal_volume"]
+    local.private_create(
+        directory / "follow-up-attempt.json",
+        {
+            "runtime": {"journal_volume": second_volume},
+            "binding": prepared.binding,
+            "state": "CLAIMED_MANUAL_REVIEW_UNTIL_SETTLED",
+            "recovery_id": "follow-up-test-id",
+            "recovery_approval_sha256": previous["approval_sha256"],
+        },
+    )
+    local.private_create(
+        directory / "follow-up-dispatch.json", {"recovery_id": "follow-up-test-id"}
+    )
+    local.private_create(
+        directory / "follow-up-outcome.json",
+        {
+            "status": "ANALYSIS_FAILED",
+            "failure_type": "no_new_evidence",
+            "tool_calls": 0,
+            "usage_status": "CONFIRMED",
+            "model_calls": 2,
+            "input_tokens": 10,
+            "output_tokens": 4,
+            "token_cost_upper_usd": "0.02",
+        },
+    )
+    local.private_directory(directory / "follow-up-artifacts")
+    local.private_create(
+        directory / "follow-up-artifacts/result.json", {"history": [], "result": None}
+    )
+    second_rows = [dict(row) for row in first_rows]
+    seen = []
+
+    def snapshot(retained):
+        assert set(retained) == {first_volume, second_volume}
+        return previous["docker"]
+
+    def rows(volume, *_):
+        seen.append(volume)
+        return first_rows if volume == first_volume else second_rows
+
+    monkeypatch.setattr(follow_up, "docker_snapshot", snapshot)
+    monkeypatch.setattr(follow_up, "journal_rows", rows)
+    follow_up.record_follow_up(prepared, seeded=True)
+    approval = follow_up.validate_follow_up(prepared, seeded=True)
+    assert set(approval["retained_volumes"]) == {first_volume, second_volume}
+    assert approval["journal_volume"] not in approval["retained_volumes"]
+    assert seen == [first_volume, second_volume, first_volume, second_volume]
+    second_rows[0]["state"] = "MANUAL_REVIEW"
+    with pytest.raises(local.Blocked, match="FOLLOW_UP_EVIDENCE_CHANGED"):
+        follow_up.validate_follow_up(prepared, seeded=True)

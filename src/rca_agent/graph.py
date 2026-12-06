@@ -76,6 +76,18 @@ class CaseContext:
         )
 
 
+def initial_metric_query(context: CaseContext) -> dict:
+    indicator = context.candidates[0]
+    return {
+        "kind": "metrics",
+        "service": indicator.split("_", 1)[0],
+        "start": context.start,
+        "end": context.end,
+        "limit": 1,
+        "indicator": indicator,
+    }
+
+
 @dataclass(frozen=True)
 class Observation:
     case_id: str
@@ -151,7 +163,12 @@ class State(TypedDict):
 
 
 def run_agent(
-    tools: TelemetryTools, reasoner: Reasoner, limits: Limits, observation_limits: ObservationLimits
+    tools: TelemetryTools,
+    reasoner: Reasoner,
+    limits: Limits,
+    observation_limits: ObservationLimits,
+    *,
+    seed_metrics: bool = False,
 ) -> dict[str, Any]:
     """No network/model calls; reasoning and tools are supplied by the caller."""
     if (
@@ -200,18 +217,7 @@ def run_agent(
     observed: dict[str, str] = {}
     observations: dict[str, Observation] = {}
 
-    def investigation(s: State):
-        if s["iterations"] >= limits.max_iterations:
-            return {"failure": "iteration_limit"}
-        iteration = s["iterations"] + 1
-        try:
-            request = reasoner.investigate(tuple(deepcopy(s["history"])), context)
-        except BrokerFailure as exc:
-            return {"failure": exc.reason, "iterations": iteration}
-        except Exception:  # noqa: BLE001 - reasoner/tool boundary returns a failure envelope
-            return {"failure": "reasoner_error", "iterations": iteration}
-        if request is None:
-            return {"iterations": iteration, "failure": ""}
+    def execute_query(s: State, request: dict, iteration: int):
         if s["calls"] >= limits.max_tool_calls:
             return {"failure": "tool_call_limit", "iterations": iteration}
         calls = s["calls"] + 1
@@ -300,6 +306,26 @@ def run_agent(
                 "history": [*s["history"], {"status": "error", "evidence_id": None}],
                 "failure": "tool_error",
             }
+
+    def seed(s: State):
+        result = execute_query(s, initial_metric_query(context), s["iterations"])
+        if not result["failure"] and not result["history"][-1].get("observation"):
+            result["failure"] = "seed_evidence_unavailable"
+        return result
+
+    def investigation(s: State):
+        if s["iterations"] >= limits.max_iterations:
+            return {"failure": "iteration_limit"}
+        iteration = s["iterations"] + 1
+        try:
+            request = reasoner.investigate(tuple(deepcopy(s["history"])), context)
+        except BrokerFailure as exc:
+            return {"failure": exc.reason, "iterations": iteration}
+        except Exception:  # noqa: BLE001 - reasoner/tool boundary returns a failure envelope
+            return {"failure": "reasoner_error", "iterations": iteration}
+        if request is None:
+            return {"iterations": iteration, "failure": ""}
+        return execute_query(s, request, iteration)
 
     def hypothesis(s: State):
         try:
@@ -409,7 +435,14 @@ def run_agent(
         ("failure", failure),
     ):
         graph.add_node(name, node)
-    graph.add_edge(START, "investigation")
+    if seed_metrics:
+        graph.add_node("seed", seed)
+        graph.add_edge(START, "seed")
+        graph.add_conditional_edges(
+            "seed", lambda s: "failure" if s["failure"] else "investigation"
+        )
+    else:
+        graph.add_edge(START, "investigation")
     graph.add_conditional_edges(
         "investigation", lambda s: "failure" if s["failure"] else "hypothesis"
     )

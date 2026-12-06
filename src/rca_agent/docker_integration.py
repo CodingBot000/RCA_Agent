@@ -17,7 +17,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from rca_agent.docker_probe import docker
-from rca_agent.graph import CaseContext, ObservationLimits
+from rca_agent.graph import CaseContext, ObservationLimits, initial_metric_query
 from rca_agent.integrated_worker import IDENTITY, MAXIMUM
 from rca_agent.ipc_protocol import IPCError, ReplayCache, validate_request, validate_response
 from rca_agent.ipc_runner import ExecutionCounters, FrameReader, FrameWriter, IPCConfig
@@ -237,6 +237,21 @@ def validate_audit(value):
         raise IPCError("invalid mock audit")
 
 
+def validate_seed(request, context):
+    expected = initial_metric_query(CaseContext(**context))
+    expected.pop("kind")
+    payload = request["payload"]
+    observations = payload["observations"]
+    if (
+        payload["phase"] != "investigate"
+        or len(observations) != 1
+        or observations[0]["source"] != "metrics"
+        or observations[0]["arguments"] != expected
+        or len(observations[0]["records"]) != 1
+    ):
+        raise IPCError("invalid initial evidence")
+
+
 def run_session(
     fault="none",
     blind_source=None,
@@ -246,6 +261,7 @@ def run_session(
     all_signals=False,
     private_output=None,
     runtime=None,
+    seed_metrics=False,
 ):
     if fault not in {
         "none",
@@ -270,6 +286,7 @@ def run_session(
     ):
         raise ValueError("live runtime cannot use a Mock or missing deployment")
     identity = runtime.identity if runtime is not None else IDENTITY
+    expected_mock_calls = (4 if seed_metrics else 6) if all_signals else 2
     started = time.monotonic()
     prefix = "rca-e2e-" + uuid.uuid4().hex
     volume = prefix + "-channel"
@@ -318,6 +335,7 @@ def run_session(
                 "all_signals": all_signals,
                 "signals": ["metrics", "logs", "traces"] if all_signals else ["metrics"],
                 "private_artifact": private_output is not None,
+                "seed_metrics": seed_metrics,
             }
             if runtime is not None:
                 common.update(runtime.public_role_config())
@@ -505,6 +523,7 @@ print('wrong_uid_denied')
             counters = ExecutionCounters(cfg)
             unique = transmitted = 0
             last_metadata = None
+            seeded = False
             for _ in range(
                 (2 * total.max_calls + 3)
                 if runtime is not None
@@ -567,6 +586,7 @@ print('wrong_uid_denied')
                                 else "UNAVAILABLE",
                                 "tool_calls": sum(counters.tool_calls.values()),
                                 "iterations": sum(counters.iterations.values()),
+                                "signals_observed": ["metrics"] if seeded else [],
                             }
                             break
                         if (
@@ -611,9 +631,9 @@ print('wrong_uid_denied')
                         or message["success"] is not True
                         or message["replay_equal"] is not True
                         or type(message["calls"]) is not int
-                        or message["calls"] != (6 if all_signals else 2)
-                        or unique != (6 if all_signals else 2)
-                        or transmitted != (7 if all_signals else 3)
+                        or message["calls"] != expected_mock_calls
+                        or unique != expected_mock_calls
+                        or transmitted != expected_mock_calls + 1
                         or message["signals_observed"]
                         != (["logs", "metrics", "traces"] if all_signals else ["metrics"])
                     ):
@@ -640,6 +660,10 @@ print('wrong_uid_denied')
                 validate_request(message)
                 if message["payload"]["context"] != context:
                     raise IPCError("unapproved context")
+                if seed_metrics and not seeded:
+                    validate_seed(message, context)
+                    counters.tool_calls[case_id] = 1
+                    seeded = True
                 previous = cache.lookup(message)
                 if previous is None:
                     counters.begin(message)
@@ -687,8 +711,8 @@ print('wrong_uid_denied')
                     result["status"] == "PASS"
                     and fault in ("none", "uds_replay")
                     and (
-                        audit["model_calls"] != (6 if all_signals else 2)
-                        or audit["http_calls"] != (12 if all_signals else 4)
+                        audit["model_calls"] != expected_mock_calls
+                        or audit["http_calls"] != 2 * expected_mock_calls
                     )
                 ):
                     raise IPCError("mock/replay accounting failed")

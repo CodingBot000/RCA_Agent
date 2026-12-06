@@ -199,7 +199,7 @@ def test_refresh_preserves_old_preparation_and_same_unused_journal(trial):
     assert local.private_bytes(directory / follow_up.APPROVAL) == original
 
 
-def test_seeded_trial_preserves_both_completed_paid_journals(trial, monkeypatch):
+def test_follow_ups_preserve_completed_paid_journals(trial, monkeypatch):
     prepared, directory, first_volume, _, first_rows = trial
     follow_up.record_follow_up(prepared)
     previous = follow_up.validate_follow_up(prepared)
@@ -292,3 +292,60 @@ def test_seeded_trial_preserves_both_completed_paid_journals(trial, monkeypatch)
     second_rows[0]["state"] = "MANUAL_REVIEW"
     with pytest.raises(local.Blocked, match="FOLLOW_UP_EVIDENCE_CHANGED"):
         follow_up.validate_follow_up(prepared, three_signals=True)
+    second_rows[0]["state"] = "COMPLETED"
+
+    prepared.binding = "b" * 64
+    follow_up.record_follow_up(prepared, three_signals=True, refresh=True)
+    refreshed = follow_up.validate_follow_up(prepared, three_signals=True)
+    fourth_volume = refreshed["journal_volume"]
+    assert fourth_volume == three["journal_volume"]
+    earlier_volumes = {first_volume, second_volume, third_volume, fourth_volume}
+    fourth_rows = [dict(first_rows[0])]
+    local.private_create(
+        directory / "three-signals-attempt.json",
+        {
+            "runtime": {"journal_volume": fourth_volume},
+            "binding": prepared.binding,
+            "state": "CLAIMED_MANUAL_REVIEW_UNTIL_SETTLED",
+            "recovery_id": "three-signals-test-id",
+            "recovery_approval_sha256": refreshed["approval_sha256"],
+        },
+    )
+    local.private_create(
+        directory / "three-signals-dispatch.json", {"recovery_id": "three-signals-test-id"}
+    )
+    local.private_create(
+        directory / "three-signals-outcome.json",
+        {
+            **local.private_read(directory / "follow-up-outcome.json"),
+            "failure_type": "tool_call_limit",
+            "tool_calls": 3,
+            "model_calls": 1,
+            "input_tokens": 5,
+            "output_tokens": 2,
+            "token_cost_upper_usd": "0.01",
+            "signals_observed": ["logs", "metrics", "traces"],
+        },
+    )
+    local.private_directory(directory / "three-signals-artifacts")
+    artifact = directory / "three-signals-artifacts/result.json"
+    local.private_create(artifact, {"history": [{}] * 3, "result": None})
+    monkeypatch.setattr(
+        follow_up,
+        "docker_snapshot",
+        lambda retained: previous["docker"] if set(retained) == earlier_volumes else {},
+    )
+    monkeypatch.setattr(
+        follow_up,
+        "journal_rows",
+        lambda volume, *args: fourth_rows if volume == fourth_volume else rows(volume, *args),
+    )
+    prepared.binding = "c" * 64
+    follow_up.record_follow_up(prepared, evidence_review=True)
+    review = follow_up.validate_follow_up(prepared, evidence_review=True)
+    assert set(review["retained_volumes"]) == earlier_volumes
+    assert review["journal_volume"] not in earlier_volumes
+    assert f"three-signals-approval-{'b' * 64}.json" in review["three_signals_records"]
+    fourth_rows[0]["state"] = "SENT"
+    with pytest.raises(local.Blocked, match="FOLLOW_UP_EVIDENCE_CHANGED"):
+        follow_up.validate_follow_up(prepared, evidence_review=True)

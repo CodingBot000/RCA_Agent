@@ -404,9 +404,13 @@ def agent(config):
         Limits(b.max_tool_calls, b.max_iterations),
         ObservationLimits(**config["observation_limits"])
         if config.get("live_mode")
-        else ObservationLimits(1, 12000 if len(config.get("signals", [])) > 1 else 4000),
+        else ObservationLimits(
+            5 if config.get("evidence_review") else 1,
+            12000 if len(config.get("signals", [])) > 1 else 4000,
+        ),
         seed_metrics=config.get("seed_metrics") is True,
         three_signals=config.get("three_signals") is True,
+        evidence_review=config.get("evidence_review") is True,
     )
     observed = sorted(
         {

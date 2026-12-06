@@ -153,18 +153,24 @@ def validate_recovery(prepared, *, claimed=False):
     return {**approval, "approval_sha256": sha(raw)}
 
 
-def claim_dispatch(args, controls, *, follow_up=False, seeded=False, three_signals=False):
+def claim_dispatch(
+    args, controls, *, follow_up=False, seeded=False, three_signals=False, evidence_review=False
+):
     """Check the final approval's scope and consume the dispatch gate before deployment."""
     prepared = prepare()
     directory = prepared.root / STORAGE
     prefix = "recovery-"
-    if follow_up or seeded or three_signals:
+    if follow_up or seeded or three_signals or evidence_review:
         from rca_agent.pilot_follow_up import prefix as trial_prefix
         from rca_agent.pilot_follow_up import validate_follow_up
 
-        prefix = trial_prefix(seeded, three_signals)
+        prefix = trial_prefix(seeded, three_signals, evidence_review)
         recovery = validate_follow_up(
-            prepared, claimed=True, seeded=seeded, three_signals=three_signals
+            prepared,
+            claimed=True,
+            seeded=seeded,
+            three_signals=three_signals,
+            evidence_review=evidence_review,
         )
     else:
         recovery = validate_recovery(prepared, claimed=True)
@@ -201,7 +207,7 @@ def claim_dispatch(args, controls, *, follow_up=False, seeded=False, three_signa
         {"recovery_id": claim["recovery_id"], "created": time.time()},
     )
     parameters = (recovery["docker"], claim["recovery_id"])
-    if seeded or three_signals:
+    if seeded or three_signals or evidence_review:
         return (*parameters, recovery["retained_volumes"])
     return (*parameters, recovery["retained_volume"]) if follow_up else parameters
 

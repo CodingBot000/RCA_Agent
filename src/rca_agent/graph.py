@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import math
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Protocol, TypedDict
@@ -13,7 +14,7 @@ from langsmith import tracing_context
 
 from rca_agent.contracts import RCAResult
 from rca_agent.model_broker import BrokerFailure
-from rca_agent.telemetry import TelemetryTools
+from rca_agent.telemetry import TelemetryTools, metric_peak_key
 
 
 @dataclass(frozen=True)
@@ -88,10 +89,30 @@ def initial_metric_query(context: CaseContext) -> dict:
     }
 
 
-def initial_signal_queries(context: CaseContext, max_records: int) -> tuple[dict, ...]:
+def initial_signal_queries(
+    context: CaseContext, max_records: int, *, evidence_review=False, anchor=None
+) -> tuple[dict, ...]:
     metric = {**initial_metric_query(context), "limit": max_records}
     shared = {k: v for k, v in metric.items() if k not in {"kind", "indicator"}}
+    if evidence_review:
+        metric["contrast"] = True
+        if anchor is not None:
+            shared["anchor"] = anchor
     return metric, {"kind": "logs", **shared}, {"kind": "traces", **shared}
+
+
+def metric_peak_time(context: CaseContext, rows) -> int:
+    indicator = context.candidates[0]
+    if not rows or any(
+        set(row) != {"time", indicator}
+        or type(row["time"]) is not int
+        or not context.start <= row["time"] < context.end
+        or type(row[indicator]) not in (int, float)
+        or not math.isfinite(row[indicator])
+        for row in rows
+    ):
+        raise ValueError("invalid peak review sample")
+    return min(rows, key=lambda row: metric_peak_key(row, indicator))["time"]
 
 
 @dataclass(frozen=True)
@@ -176,6 +197,7 @@ def run_agent(
     *,
     seed_metrics: bool = False,
     three_signals: bool = False,
+    evidence_review: bool = False,
 ) -> dict[str, Any]:
     """No network/model calls; reasoning and tools are supplied by the caller."""
     if (
@@ -184,6 +206,8 @@ def run_agent(
         or not isinstance(observation_limits, ObservationLimits)
     ):
         raise TypeError("TelemetryTools, Limits and ObservationLimits required")
+    if evidence_review and not three_signals:
+        raise ValueError("evidence review requires three initial signals")
     budget_limits = getattr(reasoner, "execution_limits", None)
     if callable(budget_limits):
         allowed_calls, allowed_iterations = budget_limits()
@@ -265,7 +289,7 @@ def run_agent(
                     or content.get("source") != kind
                     or any(
                         content.get(field) != args.get(field)
-                        for field in ("service", "start", "end")
+                        for field in ("service", "start", "end", "contrast", "anchor")
                     )
                     or content.get("truncated") != response.truncated
                 ):
@@ -321,17 +345,28 @@ def run_agent(
         return result
 
     def collect_signals(s: State):
-        requests = initial_signal_queries(context, observation_limits.max_records)
+        requests = initial_signal_queries(
+            context, observation_limits.max_records, evidence_review=evidence_review
+        )
         if limits.max_tool_calls < len(requests):
             return {"failure": "tool_call_limit"}
         state = s
         updates = {}
+        anchor = None
         for request in requests:
+            if anchor is not None:
+                request = {**request, "anchor": anchor}
             updates = execute_query(state, request, state["iterations"])
             if updates["failure"]:
                 return updates
-            if not updates["history"][-1].get("observation"):
+            observation = updates["history"][-1].get("observation")
+            if observation is None:
                 return {**updates, "failure": "seed_evidence_unavailable"}
+            if evidence_review and observation.source == "metrics":
+                try:
+                    anchor = metric_peak_time(context, observation.records)
+                except ValueError:
+                    return {**updates, "failure": "invalid_observation"}
             state = {**state, **updates}
         return updates
 
@@ -416,7 +451,9 @@ def run_agent(
                     valid = False
                     break
         failure = ""
-        if not valid and three_signals:
+        if evidence_review and not s["hypotheses"]:
+            failure = "empty_hypotheses"
+        elif not valid and three_signals:
             failure = "invalid_or_insufficient_evidence"
         elif not valid:
             failure = (

@@ -22,6 +22,7 @@ from rca_agent.graph import (
     ObservationLimits,
     initial_metric_query,
     initial_signal_queries,
+    metric_peak_time,
 )
 from rca_agent.integrated_worker import IDENTITY, MAXIMUM
 from rca_agent.ipc_protocol import IPCError, ReplayCache, validate_request, validate_response
@@ -257,12 +258,21 @@ def validate_seed(request, context):
         raise IPCError("invalid initial evidence")
 
 
-def validate_three_signals(request, context, max_records):
+def validate_three_signals(request, context, max_records, *, evidence_review=False):
     payload = request["payload"]
     rows = payload["observations"]
-    expected = initial_signal_queries(CaseContext(**context), max_records)
-    if payload["phase"] != "hypothesize" or len(rows) != len(expected):
+    if payload["phase"] != "hypothesize" or len(rows) != 3:
         raise IPCError("expected three initial observations")
+    case = CaseContext(**context)
+    anchor = None
+    if evidence_review:
+        try:
+            anchor = metric_peak_time(case, rows[0]["records"])
+        except ValueError:
+            raise IPCError("invalid reviewed metric observation") from None
+    expected = initial_signal_queries(
+        case, max_records, evidence_review=evidence_review, anchor=anchor
+    )
     for observation, query in zip(rows, expected, strict=True):
         arguments = {key: value for key, value in query.items() if key != "kind"}
         if (
@@ -285,6 +295,7 @@ def run_session(
     runtime=None,
     seed_metrics=False,
     three_signals=False,
+    evidence_review=False,
 ):
     if fault not in {
         "none",
@@ -304,6 +315,8 @@ def run_session(
         raise ValueError("unknown fault")
     if runtime is not None and fault != "none":
         raise ValueError("faults forbidden in live execution")
+    if evidence_review and not three_signals:
+        raise ValueError("evidence review requires three initial signals")
     if runtime is not None and (
         extension is None or getattr(extension, "production", False) is not True
     ):
@@ -352,7 +365,11 @@ def run_session(
             total = runtime.total_budget if runtime is not None else b
             if three_signals and min(b.max_tool_calls, total.max_tool_calls) < 3:
                 raise ValueError("three initial queries require three tool calls")
-            seed_rows = runtime.observation_limits.max_records if runtime is not None else 1
+            seed_rows = (
+                runtime.observation_limits.max_records
+                if runtime is not None
+                else (5 if evidence_review else 1)
+            )
             common = {
                 "case_id": case_id,
                 "case_budget": {**asdict(b), "max_cost_usd": str(b.max_cost_usd)},
@@ -364,6 +381,7 @@ def run_session(
                 "private_artifact": private_output is not None,
                 "seed_metrics": seed_metrics,
                 "three_signals": three_signals,
+                "evidence_review": evidence_review,
             }
             if runtime is not None:
                 common.update(runtime.public_role_config())
@@ -700,7 +718,9 @@ print('wrong_uid_denied')
                 if three_signals and previous is None:
                     if seeded:
                         raise IPCError("only one model request is allowed in this trial")
-                    validate_three_signals(message, context, seed_rows)
+                    validate_three_signals(
+                        message, context, seed_rows, evidence_review=evidence_review
+                    )
                     counters.tool_calls[case_id] = 3
                     seeded = True
                 if previous is None:

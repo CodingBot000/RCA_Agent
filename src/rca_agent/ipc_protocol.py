@@ -218,8 +218,19 @@ def validate_model_payload(payload: dict) -> None:
     if payload["instruction"] != MODEL_INSTRUCTION or payload["schema"] != expected:
         raise IPCError("unapproved model instruction or schema")
     for obs in payload["observations"]:
-        if set(obs["arguments"]) - {"service", "start", "end", "limit", "indicator"}:
+        arguments = obs["arguments"]
+        if set(arguments) - {"service", "start", "end", "limit", "indicator", "contrast", "anchor"}:
             raise IPCError("unapproved observation arguments")
+        if "contrast" in arguments and (
+            obs["source"] != "metrics" or arguments["contrast"] is not True
+        ):
+            raise IPCError("invalid contrast setting")
+        if "anchor" in arguments and (
+            obs["source"] not in {"logs", "traces"}
+            or type(arguments["anchor"]) is not int
+            or not payload["context"]["start"] <= arguments["anchor"] < payload["context"]["end"]
+        ):
+            raise IPCError("anchor outside allowed context")
 
 
 def validate_response(

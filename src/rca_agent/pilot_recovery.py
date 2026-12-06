@@ -15,6 +15,7 @@ from rca_agent.local_pilot import (
     private_create,
     private_directory,
     private_read,
+    project_approval,
 )
 
 RECORDS = ("attempt.json", "outcome.json")
@@ -168,6 +169,11 @@ def claim_dispatch(args, controls, *, follow_up=False, seeded=False, three_signa
     else:
         recovery = validate_recovery(prepared, claimed=True)
     claim = private_read(directory / (prefix + "attempt.json"))
+    if (
+        "project_approval_sha256" in claim
+        and project_approval(prepared.root) != claim["project_approval_sha256"]
+    ):
+        raise Blocked("PROJECT_APPROVAL_INVALID")
     expected_runtime = {
         **prepared.config["runtime"],
         "journal_volume": recovery["journal_volume"],

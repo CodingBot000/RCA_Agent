@@ -35,6 +35,17 @@ def prefix(seeded=False, three_signals=False):
     return "three-signals-" if three_signals else "seeded-" if seeded else "follow-up-"
 
 
+def versioned_approval(directory, mode, binding):
+    if not re.fullmatch(r"[0-9a-f]{64}", binding):
+        raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
+    return directory / f"{mode}approval-{binding}.json"
+
+
+def active_approval(directory, mode, binding):
+    current = versioned_approval(directory, mode, binding)
+    return current if os.path.lexists(current) else directory / (mode + "approval.json")
+
+
 def journal_rows(volume, context, claim_id):
     # Validate the existing volume before mounting it; do not let Docker create a name implicitly.
     if not isinstance(volume, str) or not re.fullmatch(r"rca-pilot-journal-[a-z0-9-]+", volume):
@@ -241,21 +252,40 @@ def approval_evidence(prepared, seeded, three_signals):
     return seeded_evidence(prepared) if seeded else prior_evidence(prepared)
 
 
-def record_follow_up(prepared, *, seeded=False, three_signals=False):
+def record_follow_up(prepared, *, seeded=False, three_signals=False, refresh=False):
     """Record preparation explicitly requested by the operator, before terminal consent."""
     directory = prepared.root / STORAGE
     mode = prefix(seeded, three_signals)
     if any(os.path.lexists(directory / (mode + name)) for name in CLAIMS):
         raise Blocked("FOLLOW_UP_ALREADY_CLAIMED")
+    evidence = approval_evidence(prepared, seeded, three_signals)
+    path = directory / (mode + "approval.json")
+    volume = "rca-pilot-journal-" + uuid.uuid4().hex
+    if refresh:
+        previous = private_read(path)
+        if (
+            previous["schema"] != f"pilot-{mode}1"
+            or previous["operator_uid"] != os.getuid()
+            or any(previous.get(key) != value for key, value in evidence.items())
+        ):
+            raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
+        volume = previous["journal_volume"]
+        if (
+            not isinstance(volume, str)
+            or not re.fullmatch(r"rca-pilot-journal-[0-9a-f]{32}", volume)
+            or volume in evidence.get("retained_volumes", [evidence["retained_volume"]])
+        ):
+            raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")
+        path = versioned_approval(directory, mode, prepared.binding)
     private_create(
-        directory / (mode + "approval.json"),
+        path,
         {
             "schema": f"pilot-{mode}1",
             "operator_uid": os.getuid(),
             "recorded_at": time.time(),
             "pilot_binding": prepared.binding,
-            "journal_volume": "rca-pilot-journal-" + uuid.uuid4().hex,
-            **approval_evidence(prepared, seeded, three_signals),
+            "journal_volume": volume,
+            **evidence,
         },
     )
 
@@ -266,7 +296,7 @@ def validate_follow_up(prepared, *, claimed=False, seeded=False, three_signals=F
     if not claimed and any(os.path.lexists(directory / (mode + name)) for name in CLAIMS):
         raise Blocked("FOLLOW_UP_ALREADY_CLAIMED")
     try:
-        raw = private_bytes(directory / (mode + "approval.json"))
+        raw = private_bytes(active_approval(directory, mode, prepared.binding))
     except FileNotFoundError:
         raise Blocked("FOLLOW_UP_NOT_PREPARED") from None
     approval = json.loads(raw)
@@ -306,7 +336,7 @@ def follow_up_status(root, *, seeded=False, three_signals=False):
             outcome_path.stat().st_mtime, UTC
         ).isoformat()
     # A claimed attempt can stop before journal creation. In that case the counts are unknown.
-    raw_approval = private_bytes(directory / (mode + "approval.json"))
+    raw_approval = private_bytes(active_approval(directory, mode, attempt["binding"]))
     approval = json.loads(raw_approval)
     if attempt["recovery_approval_sha256"] != sha(raw_approval):
         raise Blocked("FOLLOW_UP_EVIDENCE_CHANGED")

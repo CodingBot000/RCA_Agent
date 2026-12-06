@@ -160,6 +160,45 @@ def test_follow_up_stopped_after_consent_records_a_safe_failure(trial, monkeypat
     assert not (directory / "follow-up-live-approval.json").exists()
 
 
+def test_chat_approval_runs_without_tty_or_confirmation(trial, monkeypatch):
+    prepared, directory, _, _, _ = trial
+    follow_up.record_follow_up(prepared)
+    monkeypatch.setattr(local, "prepare", lambda *_: prepared)
+    monkeypatch.setattr(local, "require_terminal", lambda: pytest.fail("terminal required"))
+    monkeypatch.setattr(local, "run_probe", lambda *args, **kwargs: {"status": "PASS"})
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("approval requested again"))
+    monkeypatch.setattr(local, "approved_profile", lambda *args, **kwargs: None)
+    monkeypatch.setattr(local, "approval_value", lambda *args: {})
+    monkeypatch.setattr(local, "read_secret", lambda *_: pytest.fail("key read without approval"))
+    with pytest.raises(local.Blocked, match="PROJECT_APPROVAL_NOT_RECORDED"):
+        local.run(prepared, follow_up=True, chat_approved=True)
+    assert not (directory / "follow-up-attempt.json").exists()
+    grant = local.record_project_approval(prepared.root)
+    assert "expires" not in local.private_read(directory / local.PROJECT_APPROVAL)
+    assert local.record_project_approval(prepared.root) == grant
+    monkeypatch.setattr(local, "read_secret", lambda *_: bytearray(b"synthetic"))
+    monkeypatch.setattr(local, "invoke", lambda *args: {"status": "ANALYSIS_SUCCEEDED"})
+    assert local.run(prepared, follow_up=True, chat_approved=True)["status"] == "ANALYSIS_SUCCEEDED"
+    assert (
+        local.private_read(directory / "follow-up-attempt.json")["project_approval_sha256"] == grant
+    )
+    local.private_create(directory / local.PROJECT_REVOCATION, {"revoked_at": 1})
+    with pytest.raises(local.Blocked, match="PROJECT_APPROVAL_REVOKED"):
+        local.project_approval(prepared.root)
+    assert (directory / local.PROJECT_APPROVAL).exists()
+
+
+def test_refresh_preserves_old_preparation_and_same_unused_journal(trial):
+    prepared, directory, _, _, _ = trial
+    follow_up.record_follow_up(prepared)
+    original = local.private_bytes(directory / follow_up.APPROVAL)
+    reserved = json.loads(original)["journal_volume"]
+    prepared.binding = "c" * 64
+    follow_up.record_follow_up(prepared, refresh=True)
+    assert follow_up.validate_follow_up(prepared)["journal_volume"] == reserved
+    assert local.private_bytes(directory / follow_up.APPROVAL) == original
+
+
 def test_seeded_trial_preserves_both_completed_paid_journals(trial, monkeypatch):
     prepared, directory, first_volume, _, first_rows = trial
     follow_up.record_follow_up(prepared)

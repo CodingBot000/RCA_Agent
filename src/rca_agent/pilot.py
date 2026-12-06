@@ -250,6 +250,7 @@ def parser():
     mode.add_argument("--follow-up", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--seeded", action="store_true", help=argparse.SUPPRESS)
     mode.add_argument("--three-signals", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--evidence-review", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--live", action="store_true")
     return p
 
@@ -280,7 +281,8 @@ def main():
     args = None
     try:
         args = parser().parse_args()
-        if (args.recover or args.follow_up or args.seeded or args.three_signals) and not args.live:
+        follow_up = args.follow_up or args.seeded or args.three_signals or args.evidence_review
+        if (args.recover or follow_up) and not args.live:
             raise PilotError("LIVE_BLOCKED")
         values = {key: getattr(args, key) for key in Budget.__dataclass_fields__}
         b = Budget(**values)
@@ -325,6 +327,8 @@ def main():
                 or (args.approval_file.name == "seeded-live-approval.json") != args.seeded
                 or (args.approval_file.name == "three-signals-live-approval.json")
                 != args.three_signals
+                or (args.approval_file.name == "evidence-review-live-approval.json")
+                != args.evidence_review
             ):
                 raise PilotError("LIVE_BLOCKED")
             from rca_agent.approval import approved_profile
@@ -353,7 +357,7 @@ def main():
             plan(args.model, profile.total_budget, args.price_profile)
             try:
                 deployment_options = {}
-                if args.recover or args.follow_up or args.seeded or args.three_signals:
+                if args.recover or follow_up:
                     from rca_agent.pilot_recovery import claim_dispatch
 
                     deployment_options["recovery"] = claim_dispatch(
@@ -362,6 +366,7 @@ def main():
                         follow_up=args.follow_up,
                         seeded=args.seeded,
                         three_signals=args.three_signals,
+                        evidence_review=args.evidence_review,
                     )
                 with LiveDeployment(
                     profile,
@@ -381,7 +386,8 @@ def main():
                         private_output=args.private_output,
                         runtime=profile,
                         seed_metrics=args.seeded,
-                        three_signals=args.three_signals,
+                        three_signals=args.three_signals or args.evidence_review,
+                        evidence_review=args.evidence_review,
                     )
                     result["transport_failure"] = deployment.failure_code()
                 output = report(

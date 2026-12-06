@@ -70,6 +70,7 @@ def test_queries_and_evidence(tools):
         {"end": 104},
         {"limit": 101},
         {"limit": True},
+        {"contrast": 1},
         {"indicator": "db_cpu"},
     ],
 )
@@ -138,3 +139,47 @@ def test_cross_case_result_rejected(tools):
     )
     with pytest.raises(ContractError):
         tools.registry.validate_result({}, other)
+
+
+def test_review_samples_late_peak_and_nearby_case_signals(tools):
+    pq.write_table(
+        pa.table(
+            {
+                "time": [*range(100, 106), 110, 121, 140],
+                "api_cpu": [1.0] * 6 + [float("nan"), 9.0, 2.0],
+            }
+        ),
+        tools.case / "metrics.parquet",
+        row_group_size=3,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "timestamp": [100, 141, 121, 122, 120],
+                "container_name": ["api", "api", "db", "api", "api"],
+                "message": ["first", "out of scope", "other service", "after", "before"],
+            }
+        ),
+        tools.case / "logs.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "startTime": [100_000_000, 120_700_001, 121_100_000, 121_000_000],
+                "serviceName": ["api", "api", "api", "db"],
+                "duration": [1, 2, 3, 4],
+            }
+        ),
+        tools.case / "traces.parquet",
+    )
+    args = (tools.task.case_id, "api", 100, 141)
+    metrics = tools.query_metrics(*args, 5, "api_cpu", contrast=True)
+    assert metrics.truncated and metrics.records[0] == {"time": 121, "api_cpu": 9.0}
+    assert {"time": 100, "api_cpu": 1.0} in metrics.records
+    logs = tools.query_logs(*args, 2, anchor=121)
+    traces = tools.query_traces(*args, 2, anchor=121)
+    assert logs.truncated and [r["message"] for r in logs.records] == ["before", "after"]
+    assert traces.truncated and [r["duration"] for r in traces.records] == [3, 2]
+    assert tools.query_logs(*args, 2, anchor=141).status == "error"
+    assert tools.query_traces(*args, 2, anchor=True).status == "error"
+    assert json.loads(tools.registry._records[logs.evidence_id].content)["anchor"] == 121

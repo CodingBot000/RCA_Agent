@@ -377,6 +377,7 @@ def command(prepared, approval, controls, fd):
         "follow-up-live-approval.json": "--follow-up",
         "seeded-live-approval.json": "--seeded",
         "three-signals-live-approval.json": "--three-signals",
+        "evidence-review-live-approval.json": "--evidence-review",
     }.get(Path(approval).name)
     if mode is not None:
         args.append(mode)
@@ -571,6 +572,7 @@ def run(
     follow_up=False,
     seeded=False,
     three_signals=False,
+    evidence_review=False,
     chat_approved=False,
 ):
     if not chat_approved:
@@ -582,14 +584,17 @@ def run(
     private_directory(directory)
     prefix = "recovery-" if recover else ""
     validate = None
-    if seeded or follow_up or three_signals:
+    has_follow_up = seeded or follow_up or three_signals or evidence_review
+    if has_follow_up:
         from rca_agent.pilot_follow_up import prefix as trial_prefix
         from rca_agent.pilot_follow_up import validate_follow_up
 
-        prefix = trial_prefix(seeded, three_signals)
+        prefix = trial_prefix(seeded, three_signals, evidence_review)
 
         def validate(current):
-            return validate_follow_up(current, seeded=seeded, three_signals=three_signals)
+            return validate_follow_up(
+                current, seeded=seeded, three_signals=three_signals, evidence_review=evidence_review
+            )
     elif recover:
         from rca_agent.pilot_recovery import validate_recovery
 
@@ -612,7 +617,9 @@ def run(
         )
         if probe["status"] != "PASS":
             raise Blocked("WAN_TLS_BLOCKED")
-        if three_signals:
+        if evidence_review:
+            print("같은 개발 사례에서 세 신호의 표본을 정렬해 가설 요청을 1회 실행합니다.")
+        elif three_signals:
             print("Metrics·Logs·Traces를 각 한 번 조회한 뒤 가설 요청을 1회 실행합니다.")
         elif seeded:
             print("첫 모델 호출 전에 사례 범위 안의 Metrics 한 행을 조회해 증거로 전달합니다.")
@@ -681,7 +688,7 @@ def run(
             private_create(outcome, result)
             return result
         except (Exception, KeyboardInterrupt):
-            if (follow_up or seeded or three_signals) and not os.path.lexists(outcome):
+            if has_follow_up and not os.path.lexists(outcome):
                 private_create(
                     outcome,
                     {
@@ -843,6 +850,15 @@ def main():
         "--prepare-three-signals", action="store_true", help="prepare the three-signal trial"
     )
     modes.add_argument(
+        "--evidence-review", action="store_true", help="run the prepared evidence review"
+    )
+    modes.add_argument(
+        "--evidence-review-status", action="store_true", help="read the evidence review"
+    )
+    modes.add_argument(
+        "--prepare-evidence-review", action="store_true", help="prepare the evidence review"
+    )
+    modes.add_argument(
         "--record-project-approval", action="store_true", help="record explicit chat approval"
     )
     modes.add_argument(
@@ -873,7 +889,12 @@ def main():
         if args.status:
             print(json.dumps(status(), sort_keys=True))
             return
-        if args.follow_up_status or args.seeded_status or args.three_signals_status:
+        if (
+            args.follow_up_status
+            or args.seeded_status
+            or args.three_signals_status
+            or args.evidence_review_status
+        ):
             from rca_agent.pilot_follow_up import follow_up_status
 
             print(
@@ -882,35 +903,45 @@ def main():
                         ROOT,
                         seeded=args.seeded_status,
                         three_signals=args.three_signals_status,
+                        evidence_review=args.evidence_review_status,
                     ),
                     sort_keys=True,
                 )
             )
             return
-        execute = args.run or args.recover or args.follow_up or args.seeded or args.three_signals
+        execute = (
+            args.run
+            or args.recover
+            or args.follow_up
+            or args.seeded
+            or args.three_signals
+            or args.evidence_review
+        )
         if args.chat_approved:
             project_approval(ROOT)
         elif execute:
             require_terminal()  # Fail before any local approval files or WAN connections.
         prepared = prepare()
-        if args.prepare_follow_up or args.prepare_seeded or args.prepare_three_signals:
+        if (
+            args.prepare_follow_up
+            or args.prepare_seeded
+            or args.prepare_three_signals
+            or args.prepare_evidence_review
+        ):
             from rca_agent.pilot_follow_up import prefix, record_follow_up, validate_follow_up
 
             directory = ROOT / STORAGE
             private_directory(ROOT / "pilot-private-results")
             private_directory(directory)
+            options = {
+                "seeded": args.prepare_seeded,
+                "three_signals": args.prepare_three_signals,
+                "evidence_review": args.prepare_evidence_review,
+            }
             with owner_lock(directory):
-                p = prefix(args.prepare_seeded, args.prepare_three_signals)
+                p = prefix(**options)
                 if not os.path.lexists(directory / (p + "approval.json")):
-                    record_follow_up(
-                        prepared,
-                        seeded=args.prepare_seeded,
-                        three_signals=args.prepare_three_signals,
-                    )
-                options = {
-                    "seeded": args.prepare_seeded,
-                    "three_signals": args.prepare_three_signals,
-                }
+                    record_follow_up(prepared, **options)
                 try:
                     validate_follow_up(prepared, **options)
                 except Blocked as exc:
@@ -929,6 +960,7 @@ def main():
                 follow_up=args.follow_up,
                 seeded=args.seeded,
                 three_signals=args.three_signals,
+                evidence_review=args.evidence_review,
                 chat_approved=args.chat_approved,
             )
         else:

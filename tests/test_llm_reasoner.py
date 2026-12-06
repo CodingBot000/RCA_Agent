@@ -238,11 +238,12 @@ def test_seeded_empty_query_stops_before_any_model_call(tools, monkeypatch):
     assert state["model_metadata"]["calls"] == 0
 
 
-def test_three_signal_trial_sends_every_observation_in_one_model_call(tools):
+@pytest.mark.parametrize("evidence_review", [False, True])
+def test_three_signal_trial_sends_every_observation_in_one_model_call(tools, evidence_review):
     from dataclasses import asdict
 
     from rca_agent.docker_integration import validate_three_signals
-    from rca_agent.ipc_protocol import IPCError
+    from rca_agent.ipc_protocol import IPCError, validate_model_payload
 
     class ThreeSignalProvider(FakeProvider):
         def complete(self, request):
@@ -255,7 +256,18 @@ def test_three_signal_trial_sends_every_observation_in_one_model_call(tools):
                 "traces",
             ]
             ctx = asdict(CaseContext.from_tools(tools))
-            validate_three_signals({"payload": payload}, ctx, 2)
+            validate_model_payload(payload)
+            validate_three_signals({"payload": payload}, ctx, 2, evidence_review=evidence_review)
+            if evidence_review:
+                from copy import deepcopy
+
+                tampered = deepcopy(payload)
+                tampered["observations"][1]["arguments"]["anchor"] -= 1
+                with pytest.raises(IPCError, match="invalid initial observation"):
+                    validate_three_signals({"payload": tampered}, ctx, 2, evidence_review=True)
+                tampered["observations"][1]["arguments"]["anchor"] = ctx["end"]
+                with pytest.raises(IPCError, match="anchor outside allowed context"):
+                    validate_model_payload(tampered)
             with pytest.raises(IPCError, match="three initial observations"):
                 validate_three_signals(
                     {"payload": {**payload, "observations": payload["observations"][:2]}}, ctx, 2
@@ -289,13 +301,20 @@ def test_three_signal_trial_sends_every_observation_in_one_model_call(tools):
         Limits(3, 2),
         ObservationLimits(2, 12000),
         three_signals=True,
+        evidence_review=evidence_review,
     )
     assert state["result"] is not None
     assert state["calls"] == 3 and state["iterations"] == 0
     assert len(p.payloads) == 1
 
 
-def test_three_signal_trial_reports_failed_hypothesis_instead_of_tool_overrun(tools):
+@pytest.mark.parametrize(
+    "evidence_review,reason",
+    [(False, "invalid_or_insufficient_evidence"), (True, "empty_hypotheses")],
+)
+def test_three_signal_trial_reports_failed_hypothesis_instead_of_tool_overrun(
+    tools, evidence_review, reason
+):
     p = FakeProvider([ProviderResult('{"hypotheses":[]}', usage())], 20)
     state = run_agent(
         tools,
@@ -303,8 +322,9 @@ def test_three_signal_trial_reports_failed_hypothesis_instead_of_tool_overrun(to
         Limits(3, 2),
         ObservationLimits(2, 12000),
         three_signals=True,
+        evidence_review=evidence_review,
     )
-    assert state["failure"] == "invalid_or_insufficient_evidence"
+    assert state["failure"] == reason
     assert state["calls"] == 3 and len(p.payloads) == 1
 
 

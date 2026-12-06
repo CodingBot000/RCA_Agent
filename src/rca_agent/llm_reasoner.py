@@ -77,7 +77,14 @@ MODEL_INSTRUCTION = (
     "Return only JSON matching the supplied schema. "
     "During investigation, if observations are empty, first query available telemetry "
     "within the case scope and time window. Return finish when no valid investigation remains. "
-    "Ground hypotheses in observations and return an empty list if evidence is insufficient."
+    "Ground hypotheses in observations. For a contrast metric sample, compare the supplied "
+    "baseline and peak values and use timestamps to align logs and traces "
+    "(trace startTime is in microseconds). An observed deviation can support a plausible "
+    "candidate from the supplied list. Separate observed facts from tentative causal "
+    "inference and do not claim that timing proves causation. Cite each supporting "
+    "observation by its evidence_id, and copy a field and its exact value from its "
+    "zero-based record_index into the claims. Return an empty list if no candidate "
+    "can be grounded in the observations."
 )
 
 QUERY = TypeAdapter(

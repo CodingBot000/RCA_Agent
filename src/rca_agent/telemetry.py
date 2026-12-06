@@ -1,10 +1,12 @@
 """Read-only, case-scoped telemetry queries and evidence registry."""
 
 import hashlib
+import heapq
 import json
 import math
 import uuid
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,39 @@ from rca_agent.contracts import ContractError, RCAInput, RCAResult
 from rca_agent.phase1 import CASE_ID_PATTERN, load_task
 
 MAX_RESULTS = 100
+
+
+def metric_peak_key(row, indicator):
+    return -row[indicator], row["time"]
+
+
+def contrast_sample(rows, indicator, limit, midpoint):
+    """Keep the peak, low, first, last and midpoint in one bounded scan."""
+    selectors = (
+        lambda row: metric_peak_key(row, indicator),
+        lambda row: (row[indicator], row["time"]),
+        lambda row: row["time"],
+        lambda row: -row["time"],
+        lambda row: (abs(row["time"] - midpoint), row["time"]),
+    )
+    matches = [None] * len(selectors)
+    count = 0
+    for row in rows:
+        count += 1
+        value = row[indicator]
+        if type(value) not in (int, float) or not math.isfinite(value):
+            continue
+        for index, key in enumerate(selectors):
+            scored = key(row)
+            if matches[index] is None or scored < matches[index][0]:
+                matches[index] = (scored, row)
+    selected = {}
+    for match in matches:
+        if match is not None:
+            row = match[1]
+            selected.setdefault(row["time"], row)
+    sample = list(selected.values())[:limit]
+    return sample, count > len(sample)
 
 
 @dataclass(frozen=True)
@@ -105,21 +140,47 @@ class TelemetryTools:
         self.services = {x.split("_", 1)[0] for x in task.candidates}
 
     def query_metrics(
-        self, case_id: str, service: str, start: int, end: int, limit: int, indicator: str
+        self,
+        case_id: str,
+        service: str,
+        start: int,
+        end: int,
+        limit: int,
+        indicator: str,
+        *,
+        contrast: bool = False,
     ) -> QueryResponse:
-        return self._query("metrics", case_id, service, start, end, limit, indicator)
+        return self._query(
+            "metrics", case_id, service, start, end, limit, indicator, contrast=contrast
+        )
 
     def query_logs(
-        self, case_id: str, service: str, start: int, end: int, limit: int
+        self,
+        case_id: str,
+        service: str,
+        start: int,
+        end: int,
+        limit: int,
+        *,
+        anchor: int | None = None,
     ) -> QueryResponse:
-        return self._query("logs", case_id, service, start, end, limit, None)
+        return self._query("logs", case_id, service, start, end, limit, None, anchor=anchor)
 
     def query_traces(
-        self, case_id: str, service: str, start: int, end: int, limit: int
+        self,
+        case_id: str,
+        service: str,
+        start: int,
+        end: int,
+        limit: int,
+        *,
+        anchor: int | None = None,
     ) -> QueryResponse:
-        return self._query("traces", case_id, service, start, end, limit, None)
+        return self._query("traces", case_id, service, start, end, limit, None, anchor=anchor)
 
-    def _query(self, kind, case_id, service, start, end, limit, indicator):
+    def _query(
+        self, kind, case_id, service, start, end, limit, indicator, *, contrast=False, anchor=None
+    ):
         call = uuid.uuid4().hex
         try:
             if case_id != self.task.case_id or service not in self.services:
@@ -130,6 +191,10 @@ class TelemetryTools:
                 or start >= end
             ):
                 raise ContractError("invalid range or result limit")
+            if type(contrast) is not bool or (
+                anchor is not None and (type(anchor) is not int or not start <= anchor < end)
+            ):
+                raise ContractError("invalid evidence sampling settings")
             metrics_path = self.case / "metrics.parquet"
             if metrics_path.is_symlink():
                 raise ContractError("symlink not allowed")
@@ -183,15 +248,26 @@ class TelemetryTools:
             filt = (ds.field(time) >= start * scale) & (ds.field(time) < end * scale)
             if svc:
                 filt &= ds.field(svc) == service
-            scanner = dataset.scanner(columns=cols, filter=filt, batch_size=limit + 1)
-            rows = []
-            for batch in scanner.to_batches():
-                rows.extend(batch.slice(0, limit + 1 - len(rows)).to_pylist())
-                if len(rows) > limit:
-                    break
+            review = contrast or anchor is not None
+            scanner = dataset.scanner(
+                columns=cols, filter=filt, batch_size=1024 if review else limit + 1
+            )
+            stream = (row for batch in scanner.to_batches() for row in batch.to_pylist())
+            sampling = {}
+            if contrast:
+                rows, truncated = contrast_sample(stream, indicator, limit, (start + end) // 2)
+                sampling = {"contrast": True}
+            elif anchor is not None:
+                rows = heapq.nsmallest(
+                    limit + 1, stream, key=lambda row: (abs(row[time] - anchor * scale), row[time])
+                )
+                truncated = len(rows) > limit
+                sampling = {"anchor": anchor}
+            else:
+                rows = list(islice(stream, limit + 1))
+                truncated = len(rows) > limit
             if not rows:
                 return QueryResponse("empty", call, message="no matching telemetry")
-            truncated = len(rows) > limit
             rows = rows[:limit]
 
             def clean(v):
@@ -205,6 +281,7 @@ class TelemetryTools:
                     "service": service,
                     "start": start,
                     "end": end,
+                    **sampling,
                     "records": rows,
                     "truncated": truncated,
                 },

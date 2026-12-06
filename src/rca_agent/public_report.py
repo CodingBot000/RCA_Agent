@@ -25,6 +25,7 @@ SAFE_REASONS = frozenset(
         "tool_call_limit",
         "iteration_limit",
         "invalid_or_insufficient_evidence",
+        "no_new_evidence",
         "observation_limit",
         "error",
         "insufficient_evidence",

@@ -443,7 +443,15 @@ def invoke(prepared, approval, controls, raw):
             "billing_status": "UNRECONCILED",
             "actual_cost_usd": None,
         }
-        for key in ("input_tokens", "output_tokens", "tool_calls", "iterations", "model_calls"):
+        for key in (
+            "input_tokens",
+            "output_tokens",
+            "confirmed_input_tokens",
+            "confirmed_output_tokens",
+            "tool_calls",
+            "iterations",
+            "model_calls",
+        ):
             if type(value.get(key)) is int and 0 <= value[key] <= 10000000:
                 result[key] = value[key]
         from rca_agent.public_report import SAFE_REASONS
@@ -475,11 +483,14 @@ def invoke(prepared, approval, controls, raw):
         signals = value.get("signals_observed")
         if isinstance(signals, list) and all(s in ("metrics", "logs", "traces") for s in signals):
             result["signals_observed"] = sorted(set(signals))
-        cost = value.get("token_cost_upper_usd")
-        if isinstance(cost, str) and len(cost) < 40:
-            number = Decimal(cost)
-            if number.is_finite() and number >= 0:
-                result["token_cost_upper_usd"] = str(number)
+        if value.get("usage_status") in ("CONFIRMED", "PARTIAL", "UNAVAILABLE"):
+            result["usage_status"] = value["usage_status"]
+        for key in ("token_cost_upper_usd", "confirmed_token_cost_upper_usd"):
+            cost = value.get(key)
+            if isinstance(cost, str) and len(cost) < 40:
+                number = Decimal(cost)
+                if number.is_finite() and number >= 0:
+                    result[key] = str(number)
         return result
     finally:
         raw[:] = b"\0" * len(raw)

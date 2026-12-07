@@ -9,6 +9,8 @@ SAFE_REASONS = frozenset(
         "case_context_error",
         "execution_limit_mismatch",
         "invalid_model_response",
+        "output_token_limit",
+        "evidence_validation_failed",
         "invalid_observation",
         "input_estimate_unavailable",
         "usage_unavailable",

@@ -22,6 +22,7 @@ from rca_agent.graph import (
     initial_signal_queries,
     metric_peak_time,
 )
+from rca_agent.holdout import NEW_HOLDOUT
 from rca_agent.live_deployment import LiveDeployment
 from rca_agent.local_pilot import (
     ROOT,
@@ -37,8 +38,9 @@ from rca_agent.local_pilot import (
     read_secret,
 )
 from rca_agent.model_broker import Budget, Pricing
-from rca_agent.phase1 import validate_blind
-from rca_agent.pilot import CATALOG
+from rca_agent.multi_evidence import build_bundle
+from rca_agent.phase1 import REVISION, validate_blind
+from rca_agent.pilot import CATALOG, development_case
 from rca_agent.pilot_follow_up import journal_rows, usage_summary
 from rca_agent.pilot_recovery import docker_snapshot
 from rca_agent.production_provider import LivePermit
@@ -51,14 +53,27 @@ CASE_COST = Decimal("0.05")
 TOTAL_COST = Decimal("1.00")
 BLIND = Path("phase1-data/blind-private-v2")
 DIRECTORY = Path("pilot-private-results/evaluation-re2ob-20-v1")
+MULTI_DIRECTORY = Path("pilot-private-results/evaluation-re2ob-20-v2")
+DEV_DIRECTORY = Path("pilot-private-results/multi-candidate-development")
+DEV = Path("development-data/pilot-v1/cases")
 TOOLS = Path("pilot-private-results/evaluation-tools")
 PILOT_CONFIG = Path("configs/pilot-preflight-v0.8.json")
 
 
-def plan_case(blind, case):
+def plan_case(blind, case, *, multi=False):
     files = blind_file_hashes(case)
     tools = TelemetryTools(blind, case.name, EvidenceRegistry(case.name))
     context = CaseContext.from_tools(tools)
+    if multi:
+        bundle = build_bundle(case, context, 5)
+        if blind_file_hashes(case) != files:
+            raise ValueError("multi-candidate input changed")
+        return {
+            "case_id": case.name,
+            "multi_review": True,
+            "files": files,
+            "candidate_count": len(bundle["metrics"]),
+        }
     services = tools.shared_signal_services(context.start, context.end)
     indicator = next((c for c in context.candidates if c.split("_", 1)[0] in services), None)
     if indicator is None:
@@ -80,16 +95,49 @@ def plan_case(blind, case):
     return {"case_id": case.name, "indicator": indicator, "files": files}
 
 
-def describe(root):
-    blind = root / BLIND
-    validate_blind(blind)
+def blind_source(root, scope):
+    return root / {"baseline": BLIND, "holdout": NEW_HOLDOUT / "blind", "development": DEV}[scope]
+
+
+def describe(root, scope="baseline"):
+    blind = blind_source(root, scope)
+    binding = {}
+    if scope == "development":
+        manifest = blind / "manifest.json"
+        case = blind / private_read(manifest)["directory"]
+        proof = blind.parent / "private/provenance.json"
+        development_case(
+            blind,
+            case,
+            manifest,
+            provenance=proof,
+            evaluation_mapping=root / "phase1-data/official-evaluator-private-v2/selection.json",
+        )
+        cases = [case]
+        binding["provenance"] = digest(proof)
+    else:
+        validate_blind(blind)
+        cases = sorted(blind.iterdir())
+    if scope == "holdout":
+        receipt = root / NEW_HOLDOUT / "receipt.json"
+        info = private_read(receipt)
+        if (
+            info["overlaps"] != 0
+            or info["dataset_revision"] != REVISION
+            or info["case_count"] != COUNT
+        ):
+            raise ValueError("invalid holdout provenance")
+        binding["holdout_receipt"] = digest(receipt)
+    if scope != "baseline":
+        binding["scope"] = scope
     return {
+        **binding,
         "source": source_hash(),
         "config_digest": digest(root / PILOT_CONFIG),
         "lock_digest": digest(root / "uv.lock"),
         "case_cost_usd": str(CASE_COST),
-        "total_cost_usd": str(TOTAL_COST),
-        "cases": [plan_case(blind, case) for case in sorted(blind.iterdir())],
+        "total_cost_usd": str(CASE_COST * len(cases)),
+        "cases": [plan_case(blind, case, multi=scope != "baseline") for case in cases],
     }
 
 
@@ -101,13 +149,14 @@ def mock_receipt(directory, description):
 def run_mock(root, directory, description):
     from rca_agent.mock_egress import MockEgress
 
+    count = len(description["cases"])
     for ordinal, case in enumerate(description["cases"], 1):
         with (
             tempfile.TemporaryDirectory(prefix="rca-benchmark-mock-") as temp,
             MockEgress() as mock,
         ):
             outcome = run_session(
-                blind_source=root / BLIND,
+                blind_source=blind_source(root, description.get("scope", "baseline")),
                 case_id=case["case_id"],
                 extension=mock,
                 private_output=Path(temp),
@@ -122,8 +171,8 @@ def run_mock(root, directory, description):
             or not outcome["roles_isolated"]
         ):
             raise ValueError("evaluation mock failed")
-        print(json.dumps({"mock_case_complete": ordinal, "total_cases": COUNT}), flush=True)
-    private_create(mock_receipt(directory, description), {"cases_passed": COUNT})
+        print(json.dumps({"mock_case_complete": ordinal, "total_cases": count}), flush=True)
+    private_create(mock_receipt(directory, description), {"cases_passed": count})
 
 
 def runtime_profile(root):
@@ -164,7 +213,8 @@ def local_journals():
 
 
 def prepare_live(root, directory, description):
-    if private_read(mock_receipt(directory, description)) != {"cases_passed": COUNT}:
+    count = len(description["cases"])
+    if private_read(mock_receipt(directory, description)) != {"cases_passed": count}:
         raise ValueError("complete offline rehearsal required")
     profile, _ = runtime_profile(root)
     journals = local_journals()
@@ -177,10 +227,27 @@ def prepare_live(root, directory, description):
         "retained_journals": journals,
         "docker": docker_snapshot(journals),
     }
-    scoring_inputs(root)
-    verify_scorer(root / TOOLS)
+    preflight_scoring(root, description)
     private_create(directory / "plan.json", plan)
-    return {"status": "READY_FOR_EVALUATION", "cases": COUNT, "model": profile.model}
+    return {"status": "READY_FOR_EVALUATION", "cases": count, "model": profile.model}
+
+
+def preflight_scoring(root, plan):
+    scope = plan.get("scope", "baseline")
+    if scope != "development":
+        scoring_inputs(root, root / NEW_HOLDOUT if scope == "holdout" else None)
+        verify_scorer(root / TOOLS)
+    if scope == "holdout":
+        dev = root / DEV_DIRECTORY
+        validation = private_read(dev / "finished.json")
+        dev_plan = private_read(dev / "plan.json")
+        if (
+            dev_plan["source"] != plan["source"]
+            or validation["status"] != "COMPLETE"
+            or public_summary(validation)["accepted_rankings"] != 1
+            or dev_plan["cases"][0]["candidate_count"] < 2
+        ):
+            raise ValueError("multi-candidate live development verification required")
 
 
 def check_environment(root, plan):
@@ -212,7 +279,9 @@ def case_claim(directory, ordinal, case, profile):
     return case_dir, claim
 
 
-def execute_case(root, case_dir, case, claim, profile, settings, snapshot, retained):
+def execute_case(
+    root, case_dir, case, claim, profile, settings, snapshot, retained, scope="baseline"
+):
     read_fd, write_fd = os.pipe()
     raw = None
     try:
@@ -233,7 +302,7 @@ def execute_case(root, case_dir, case, claim, profile, settings, snapshot, retai
             recovery=(snapshot, claim["id"], retained),
         ) as deployment:
             result = run_session(
-                blind_source=root / BLIND,
+                blind_source=blind_source(root, scope),
                 case_id=case["case_id"],
                 extension=deployment,
                 private_output=case_dir,
@@ -317,20 +386,21 @@ def settle_case(directory, case_dir, claim, profile, snapshot, result):
 
 
 def run_live(root, directory, plan):
-    if len(plan["cases"]) != COUNT or len({c["case_id"] for c in plan["cases"]}) != COUNT:
+    scope = plan.get("scope", "baseline")
+    count = 1 if scope == "development" else COUNT
+    if len(plan["cases"]) != count or len({c["case_id"] for c in plan["cases"]}) != count:
         raise ValueError("unexpected evaluation sample")
-    description = describe(root)
+    description = describe(root, scope)
     if (
         plan["case_cost_usd"] != str(CASE_COST)
-        or plan["total_cost_usd"] != str(TOTAL_COST)
-        or private_read(mock_receipt(directory, description)) != {"cases_passed": COUNT}
+        or plan["total_cost_usd"] != str(CASE_COST * count)
+        or private_read(mock_receipt(directory, description)) != {"cases_passed": count}
         or any(plan[k] != v for k, v in description.items())
     ):
         raise ValueError("evaluation plan changed")
     profile, settings = runtime_profile(root)
     check_environment(root, plan)
-    scoring_inputs(root)
-    verify_scorer(root / TOOLS)
+    preflight_scoring(root, plan)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     retained = list(plan["retained_journals"])
     snapshot = plan["docker"]
@@ -346,12 +416,21 @@ def run_live(root, directory, plan):
 def run_remaining(root, directory, segment, plan, profile, settings, outcomes, retained):
     snapshot = plan["docker"]
     start = len(outcomes)
+    count = len(plan["cases"])
     for ordinal, case in enumerate(plan["cases"][start:], start + 1):
         try:
             check_environment(root, plan)
             case_dir, claim = case_claim(directory, ordinal, case, profile)
             result = execute_case(
-                root, case_dir, case, claim, profile, settings, snapshot, retained
+                root,
+                case_dir,
+                case,
+                claim,
+                profile,
+                settings,
+                snapshot,
+                retained,
+                plan.get("scope", "baseline"),
             )
             outcome = settle_case(directory, case_dir, claim, profile, snapshot, result)
             retained.append(claim["volume"])
@@ -364,12 +443,12 @@ def run_remaining(root, directory, segment, plan, profile, settings, outcomes, r
         outcomes.append(outcome)
         print(
             json.dumps(
-                {"settled_cases": ordinal, "total_cases": COUNT, "case_status": outcome["status"]}
+                {"settled_cases": ordinal, "total_cases": count, "case_status": outcome["status"]}
             ),
             flush=True,
         )
     finish = {
-        "status": "COMPLETE" if len(outcomes) == COUNT else "STOPPED",
+        "status": "COMPLETE" if len(outcomes) == count else "STOPPED",
         "outcomes": outcomes,
         "plan_digest": digest(segment / "plan.json"),
         "finished_at": time.time(),
@@ -395,7 +474,7 @@ def continued_plan(root, directory, old_plan):
     expected_dirs = {f"case-{n:02d}" for n in range(1, stop["ordinal"] + 1)}
     if {p.name for p in directory.glob("case-*")} != expected_dirs:
         raise ValueError("later evaluation case already claimed")
-    description = describe(root)
+    description = describe(root, old_plan.get("scope", "baseline"))
     if any(old_plan[k] != v for k, v in description.items() if k != "source") or (
         private_read(mock_receipt(directory, description)) != {"cases_passed": COUNT}
     ):
@@ -448,8 +527,7 @@ def continued_plan(root, directory, old_plan):
         "earlier_results": digest(directory / "finished.json"),
     }
     check_environment(root, plan)
-    scoring_inputs(root)
-    verify_scorer(root / TOOLS)
+    preflight_scoring(root, plan)
     return plan, profile, settings, outcomes, retained
 
 
@@ -489,21 +567,33 @@ def main():
     modes = parser.add_mutually_exclusive_group(required=True)
     for mode in ("mock", "prepare-live", "run-live", "continue-live", "score", "status"):
         modes.add_argument("--" + mode, action="store_true")
+    parser.add_argument(
+        "--scope", choices=("baseline", "development", "holdout"), default="baseline"
+    )
     args = parser.parse_args()
     try:
         root = ROOT
-        directory = root / DIRECTORY
+        directory = (
+            root
+            / {
+                "baseline": DIRECTORY,
+                "development": DEV_DIRECTORY,
+                "holdout": MULTI_DIRECTORY,
+            }[args.scope]
+        )
         private_directory(root / "pilot-private-results")
         private_directory(directory)
         with owner_lock(root / STORAGE):
             if args.mock or args.prepare_live:
-                description = describe(root)
+                description = describe(root, args.scope)
                 if args.mock:
                     run_mock(root, directory, description)
                     return
                 output = prepare_live(root, directory, description)
             else:
                 plan = private_read(directory / "plan.json")
+                if plan.get("scope", "baseline") != args.scope:
+                    raise ValueError("evaluation scope changed")
                 if args.run_live:
                     output = run_live(root, directory, plan)
                 elif args.continue_live:
@@ -518,8 +608,16 @@ def main():
                         raise ValueError("sealed evaluation plan differs")
                     output = public_summary(finish)
                     if args.score:
+                        if args.scope == "development":
+                            raise ValueError("development cases have no benchmark score")
                         output["score"] = score_batch(
-                            root, directory, root / TOOLS, finish, plan, finish_path=finish_path
+                            root,
+                            directory,
+                            root / TOOLS,
+                            finish,
+                            plan,
+                            finish_path=finish_path,
+                            holdout=root / NEW_HOLDOUT if args.scope == "holdout" else None,
                         )
         print(json.dumps(output, sort_keys=True))
     except (Exception, KeyboardInterrupt):  # noqa: BLE001 - do not print private details

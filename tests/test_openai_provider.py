@@ -130,6 +130,21 @@ def test_incomplete_and_refusal():
         assert result.error and result.content is None
 
 
+def test_output_limit_keeps_confirmed_usage():
+    data = response(
+        status="incomplete",
+        content=[
+            {"type": "output_text", "text": "{", "annotations": []},
+        ],
+    )
+    data["incomplete_details"] = {"reason": "max_output_tokens"}
+    result = complete(
+        make(lambda _: httpx.Response(200, json=data)), payload(), 20, model="gpt-6-luna"
+    )
+    assert result.error == "output_token_limit" and result.content is None
+    assert result.usage.output_tokens == 5
+
+
 def test_non_mock_transport_forbidden():
     with pytest.raises(TypeError):
         OpenAIProvider(transport=httpx.HTTPTransport(), pricing=Pricing(Decimal(0), Decimal(0)))
@@ -220,6 +235,7 @@ def test_invalid_structured_output_fails_closed():
         make(lambda request: httpx.Response(200, json=invalid)), payload(), 20, model="gpt-6-luna"
     )
     assert result.content is None and result.error
+    assert result.usage is not None and result.error == "invalid_model_response"
 
 
 def test_count_and_response_share_request_fields():

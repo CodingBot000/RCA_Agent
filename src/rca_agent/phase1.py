@@ -13,6 +13,7 @@ import secrets
 import shutil
 import urllib.request
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from rca_agent.contracts import ContractError, RCAInput
@@ -73,9 +74,10 @@ def case_id(key: bytes, domain: str, source_case: str) -> str:
     return "re2-ob-v2-" + _keyed_order(key, domain, source_case)[:32]
 
 
-def select_cases(rows: list[dict], key: bytes) -> list[dict]:
+def select_cases(rows: list[dict], key: bytes, excluded=()) -> list[dict]:
     """Select 20 non-legacy cases using a private key and balanced fault strata."""
     legacy = {r["case"] for r in _legacy_select_cases(rows)}
+    legacy.update(excluded)
     pool = [r for r in rows if r.get("dataset") == "RE2-OB" and r["case"] not in legacy]
     groups = {f: [r for r in pool if r["fault"] == f] for f in FAULTS}
     order = sorted(FAULTS, key=lambda f: _keyed_order(key, "fault", f))
@@ -124,11 +126,16 @@ def download_file(url: str, path: Path) -> None:
         shutil.copyfileobj(response, out)
 
 
-def prepare(destination: Path, key_path: Path | None = None) -> None:
+def prepare(
+    destination: Path, key_path: Path | None = None, *, index_source=None, excluded=()
+) -> None:
     """Download a secret sample; an existing private key can reproduce it."""
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
     index = destination / "cases.parquet"
-    download_file(f"{BASE}/cases.parquet", index)
+    if index_source is None:
+        download_file(f"{BASE}/cases.parquet", index)
+    else:
+        shutil.copyfile(index_source, index)
     if hashlib.sha256(index.read_bytes()).hexdigest() != INDEX_SHA256:
         raise ContractError("index does not match the pinned dataset revision")
     private = destination / "private"
@@ -138,16 +145,21 @@ def prepare(destination: Path, key_path: Path | None = None) -> None:
     fd = os.open(output_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(key)
-    selected = select_cases(read_index(index), key)
+    selected = select_cases(read_index(index), key, excluded)
+    if excluded:
+        if not all(CASE_PATTERN.fullmatch(name) for name in excluded):
+            raise ContractError("invalid excluded source")
+        (private / "excluded.json").write_text(json.dumps(sorted(set(excluded))))
     raw = private / "raw"
     raw.mkdir(mode=0o700)
     mapping = []
+    downloads = []
     for item in selected:
         case_id_value = case_id(key, "phase-id", item["case"])
         target = raw / case_id_value
         target.mkdir(mode=0o700)
         for name in FILES:
-            download_file(f"{BASE}/{item['case']}/{name}", target / name)
+            downloads.append((f"{BASE}/{item['case']}/{name}", target / name))
         mapping.append(
             {
                 "case_id": case_id_value,
@@ -156,6 +168,13 @@ def prepare(destination: Path, key_path: Path | None = None) -> None:
                 "root_cause_service": item["root_cause_service"],
             }
         )
+    if index_source is None:
+        for url, path in downloads:
+            download_file(url, path)
+    else:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for job in [pool.submit(download_file, url, path) for url, path in downloads]:
+                job.result()
     answers = private / "mapping.json"
     answers.write_text(json.dumps(mapping, indent=2) + "\n", encoding="utf-8")
     answers.chmod(0o600)
@@ -170,7 +189,15 @@ def validate_private_sample(private: Path) -> tuple[list[dict], bytes]:
     if hashlib.sha256(index.read_bytes()).hexdigest() != INDEX_SHA256:
         raise ContractError("index does not match the pinned dataset revision")
     key = read_private_key(private / "selection.key")
-    selected = select_cases(read_index(index), key)
+    exclusions = private / "excluded.json"
+    if exclusions.is_symlink():
+        raise ContractError("exclusions must be independent")
+    excluded = json.loads(exclusions.read_text()) if exclusions.is_file() else []
+    if not isinstance(excluded, list) or any(
+        not isinstance(name, str) or not CASE_PATTERN.fullmatch(name) for name in excluded
+    ):
+        raise ContractError("invalid excluded source")
+    selected = select_cases(read_index(index), key, excluded)
     mapping = json.loads(mapping_file.read_text())
     expected = [
         {

@@ -174,6 +174,25 @@ class TelemetryTools:
             "metrics", case_id, service, start, end, limit, indicator, contrast=contrast
         )
 
+    def record_bundle(self, kind, arguments, rows):
+        """Register the output of the case-local bundled sampler."""
+        return self._record(kind, uuid.uuid4().hex, arguments, rows, True)
+
+    def _record(self, kind, call, arguments, rows, truncated):
+        content = json.dumps(
+            {"source": kind, "call_id": call, **arguments, "records": rows, "truncated": truncated},
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
+        )
+        evidence_id = hashlib.sha256(content.encode()).hexdigest()
+        self.registry.register(
+            EvidenceRecord(evidence_id, self.task.case_id, call, kind, content),
+            status="ok",
+            _proof=self.registry._capability,
+        )
+        return QueryResponse("ok", call, evidence_id, tuple(rows), truncated=truncated)
+
     def query_logs(
         self,
         case_id: str,
@@ -294,27 +313,12 @@ class TelemetryTools:
                 return None if isinstance(v, float) and not math.isfinite(v) else v
 
             rows = [{k: clean(v) for k, v in row.items()} for row in rows]
-            content = json.dumps(
-                {
-                    "source": kind,
-                    "call_id": call,
-                    "service": service,
-                    "start": start,
-                    "end": end,
-                    **sampling,
-                    "records": rows,
-                    "truncated": truncated,
-                },
-                sort_keys=True,
-                ensure_ascii=False,
-                allow_nan=False,
+            return self._record(
+                kind,
+                call,
+                {"service": service, "start": start, "end": end, **sampling},
+                rows,
+                truncated,
             )
-            evidence_id = hashlib.sha256(content.encode()).hexdigest()
-            self.registry.register(
-                EvidenceRecord(evidence_id, case_id, call, kind, content),
-                status="ok",
-                _proof=self.registry._capability,
-            )
-            return QueryResponse("ok", call, evidence_id, tuple(rows), truncated=truncated)
         except (ContractError, OSError, ValueError, TypeError, KeyError) as exc:
             return QueryResponse("error", call, message=str(exc))

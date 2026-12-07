@@ -23,8 +23,9 @@ REVISION = "afeacb11bcc94dadfd1c8f483ee4377b2b8b614e"
 BASE = f"https://huggingface.co/datasets/phamquiluan/RCAEval/resolve/{REVISION}"
 FAULTS = ("cpu", "delay", "disk", "loss", "mem", "socket")
 FILES = ("metrics.parquet", "logs.parquet", "traces.parquet", "inject_time.txt")
-CASE_ID_PATTERN = re.compile(r"re2-ob-v2-[0-9a-f]{32}\Z")
+CASE_ID_PATTERN = re.compile(r"re2-(?:ob|tt)-v2-[0-9a-f]{32}\Z")
 CASE_PATTERN = re.compile(r"re2ob_[a-z0-9-]+_(?:cpu|delay|disk|loss|mem|socket)_\d+\Z")
+TT_CASE_PATTERN = re.compile(r"re2tt_[a-z0-9-]+_(?:cpu|delay|disk|loss|mem|socket)_\d+\Z")
 
 
 def _order(value: str) -> str:
@@ -71,24 +72,51 @@ def _keyed_order(key: bytes, domain: str, value: str) -> str:
 
 
 def case_id(key: bytes, domain: str, source_case: str) -> str:
-    return "re2-ob-v2-" + _keyed_order(key, domain, source_case)[:32]
+    prefix = "re2-tt" if TT_CASE_PATTERN.fullmatch(source_case) else "re2-ob"
+    return prefix + "-v2-" + _keyed_order(key, domain, source_case)[:32]
 
 
-def select_cases(rows: list[dict], key: bytes, excluded=(), *, count=20) -> list[dict]:
+def select_cases(
+    rows: list[dict], key: bytes, excluded=(), *, count=20, dataset="RE2-OB"
+) -> list[dict]:
     """Select 20 non-legacy cases using a private key and balanced fault strata."""
-    legacy = {r["case"] for r in _legacy_select_cases(rows)}
-    legacy.update(excluded)
-    pool = [r for r in rows if r.get("dataset") == "RE2-OB" and r["case"] not in legacy]
-    if count != 20:
+    if dataset == "RE2-OB":
+        legacy = {r["case"] for r in _legacy_select_cases(rows)}
+        legacy.update(excluded)
+        pool = [r for r in rows if r.get("dataset") == dataset and r["case"] not in legacy]
+    elif dataset == "RE2-TT":
+        if count not in {10, 20}:
+            raise ValueError("invalid Train Ticket cohort size")
+        candidates = [r for r in rows if r.get("dataset") == dataset]
+        if (
+            len(candidates) != 90
+            or len({r["case"] for r in candidates}) != 90
+            or any(
+                not TT_CASE_PATTERN.fullmatch(r["case"]) or r["fault"] not in FAULTS
+                for r in candidates
+            )
+        ):
+            raise ValueError("invalid pinned Train Ticket index")
+        pool = [
+            r
+            for r in candidates
+            if r["case"] not in excluded
+            and r.get("has_logs") is True
+            and r.get("has_traces") is True
+        ]
+    else:
+        raise ValueError("unsupported holdout dataset")
+    if dataset == "RE2-OB" and count != 20:
         if not 1 <= count < 20 or len(pool) != count:
             raise ValueError("comparison requires the complete remaining pool")
         return sorted(pool, key=lambda r: _keyed_order(key, "phase-order", r["case"]))
     groups = {f: [r for r in pool if r["fault"] == f] for f in FAULTS}
     order = sorted(FAULTS, key=lambda f: _keyed_order(key, "fault", f))
-    extra = [fault for fault in order if len(groups[fault]) >= 4][:2]
-    if len(extra) < 2:
+    minimum, surplus = divmod(count, len(FAULTS))
+    extra = [fault for fault in order if len(groups[fault]) > minimum][:surplus]
+    if len(extra) < surplus:
         raise ValueError("insufficient cases for balanced selection")
-    quotas = {f: 3 + (f in extra) for f in FAULTS}
+    quotas = {f: minimum + (f in extra) for f in FAULTS}
     counts: Counter = Counter()
     selected = []
     for fault in order:
@@ -118,12 +146,13 @@ def read_private_key(path: Path) -> bytes:
     return key
 
 
-def read_index(path: Path) -> list[dict]:
+def read_index(path: Path, *, include_signals=False) -> list[dict]:
     import pyarrow.parquet as pq
 
-    return pq.read_table(
-        path, columns=["dataset", "case", "fault", "root_cause_service"]
-    ).to_pylist()
+    columns = ["dataset", "case", "fault", "root_cause_service"]
+    if include_signals:
+        columns += ["has_logs", "has_traces"]
+    return pq.read_table(path, columns=columns).to_pylist()
 
 
 def download_file(url: str, path: Path) -> None:
@@ -134,7 +163,13 @@ def download_file(url: str, path: Path) -> None:
 
 
 def prepare(
-    destination: Path, key_path: Path | None = None, *, index_source=None, excluded=(), count=20
+    destination: Path,
+    key_path: Path | None = None,
+    *,
+    index_source=None,
+    excluded=(),
+    count=20,
+    dataset="RE2-OB",
 ) -> None:
     """Download a secret sample; an existing private key can reproduce it."""
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -152,7 +187,14 @@ def prepare(
     fd = os.open(output_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(key)
-    selected = select_cases(read_index(index), key, excluded, count=count)
+    rows = read_index(index, include_signals=True) if dataset == "RE2-TT" else read_index(index)
+    selected = select_cases(
+        rows,
+        key,
+        excluded,
+        count=count,
+        dataset=dataset,
+    )
     if excluded:
         if not all(CASE_PATTERN.fullmatch(name) for name in excluded):
             raise ContractError("invalid excluded source")
@@ -188,7 +230,9 @@ def prepare(
     index.rename(private / "cases.parquet")
 
 
-def validate_private_sample(private: Path, *, count=20) -> tuple[list[dict], bytes]:
+def validate_private_sample(
+    private: Path, *, count=20, dataset="RE2-OB"
+) -> tuple[list[dict], bytes]:
     index = private / "cases.parquet"
     mapping_file = private / "mapping.json"
     if private.is_symlink() or index.is_symlink() or mapping_file.is_symlink():
@@ -204,7 +248,14 @@ def validate_private_sample(private: Path, *, count=20) -> tuple[list[dict], byt
         not isinstance(name, str) or not CASE_PATTERN.fullmatch(name) for name in excluded
     ):
         raise ContractError("invalid excluded source")
-    selected = select_cases(read_index(index), key, excluded, count=count)
+    rows = read_index(index, include_signals=True) if dataset == "RE2-TT" else read_index(index)
+    selected = select_cases(
+        rows,
+        key,
+        excluded,
+        count=count,
+        dataset=dataset,
+    )
     mapping = json.loads(mapping_file.read_text())
     expected = [
         {
@@ -220,7 +271,7 @@ def validate_private_sample(private: Path, *, count=20) -> tuple[list[dict], byt
     return mapping, key
 
 
-def export_blind(raw: Path, output: Path, *, count=20) -> None:
+def export_blind(raw: Path, output: Path, *, count=20, dataset="RE2-OB") -> None:
     """Export transformed v2 data; host must mount only output read-only."""
     import pyarrow.parquet as pq
 
@@ -228,7 +279,7 @@ def export_blind(raw: Path, output: Path, *, count=20) -> None:
 
     if raw.is_symlink() or not raw.is_dir():
         raise ContractError("raw must be a directory")
-    mapping, key = validate_private_sample(raw.parent, count=count)
+    mapping, key = validate_private_sample(raw.parent, count=count, dataset=dataset)
     expected = {item["case_id"] for item in mapping}
     if {p.name for p in raw.iterdir()} != expected:
         raise ContractError(f"expected exactly {count} private cases")

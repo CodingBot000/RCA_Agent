@@ -68,6 +68,27 @@ def test_small_exhaustive_holdout_includes_every_unused_source():
         select_cases(rows, b"x" * 32, excluded[:-1], count=10)
 
 
+def test_train_ticket_selection_is_balanced_and_requires_three_signals():
+    rows = [
+        {
+            **row,
+            "dataset": "RE2-TT",
+            "case": row["case"].replace("re2ob_", "re2tt_"),
+            "has_traces": True,
+            "has_logs": i > 14,
+        }
+        for i, row in enumerate(sample_rows())
+    ]
+    with pytest.raises(ValueError, match="insufficient"):
+        select_cases(rows, b"x" * 32, count=10, dataset="RE2-TT")
+    rows[0]["has_logs"] = True
+    selected = select_cases(rows, b"x" * 32, count=10, dataset="RE2-TT")
+    assert len(selected) == 10
+    assert sorted(Counter(row["fault"] for row in selected).values()) == [1, 1, 2, 2, 2, 2]
+    assert all(row["has_logs"] and row["has_traces"] for row in selected)
+    assert case_id(b"x" * 32, "test", selected[0]["case"]).startswith("re2-tt-v2-")
+
+
 @pytest.fixture
 def raw_cases(tmp_path, monkeypatch):
     from rca_agent import phase1

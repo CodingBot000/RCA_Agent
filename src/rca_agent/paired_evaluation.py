@@ -5,6 +5,7 @@ import json
 import resource
 import tempfile
 import time
+from collections import Counter
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
@@ -13,7 +14,7 @@ from rca_agent import evaluation as ev
 from rca_agent.docker_integration import blind_file_hashes, run_session, source_hash
 from rca_agent.evaluation_scoring import score_batch, scoring_inputs, verify_scorer
 from rca_agent.graph import CaseContext
-from rca_agent.holdout import PAIRED_HOLDOUT, REFERENCE_COUNT, REFERENCE_HOLDOUT
+from rca_agent.holdout import BOUND_HOLDOUT, PAIRED_HOLDOUT, REFERENCE_COUNT, REFERENCE_HOLDOUT
 from rca_agent.multi_evidence import build_bundle
 from rca_agent.phase1 import REVISION, validate_blind
 from rca_agent.pilot_recovery import verify_empty_journal
@@ -33,6 +34,7 @@ class Comparison:
     arms: tuple[str, str]
     count: int
     prior_sources: int
+    dataset: str = "RE2-OB"
 
 
 METRIC_COMPARISON = Comparison("metrics", PAIRED_HOLDOUT, DIRECTORY, "paired", ARMS, ev.COUNT, 60)
@@ -44,6 +46,16 @@ REFERENCE_COMPARISON = Comparison(
     ("literal", "reference"),
     REFERENCE_COUNT,
     80,
+)
+BOUND_COMPARISON = Comparison(
+    "bound",
+    BOUND_HOLDOUT,
+    Path("pilot-private-results/paired-bound-claim-v1"),
+    "bound-paired",
+    ("literal", "bound"),
+    10,
+    0,
+    "RE2-TT",
 )
 
 
@@ -71,6 +83,7 @@ def describe(root, comparison=METRIC_COMPARISON):
         or receipt["case_count"] != comparison.count
         or receipt["overlaps"] != 0
         or receipt["excluded_prior_sources"] < comparison.prior_sources
+        or receipt.get("dataset", "RE2-OB") != comparison.dataset
     ):
         raise ValueError("paired holdout receipt invalid")
     blind = holdout / "blind"
@@ -99,6 +112,7 @@ def describe(root, comparison=METRIC_COMPARISON):
         )
     return {
         "comparison": comparison.name,
+        "dataset": comparison.dataset,
         "source": source_hash(),
         "config_digest": ev.digest(root / ev.PILOT_CONFIG),
         "multi_config_digest": ev.digest(root / ev.MULTI_CONFIG),
@@ -117,6 +131,12 @@ def case_variant(case, arm, comparison=METRIC_COMPARISON):
         raise ValueError("unexpected comparison arm")
     if comparison == REFERENCE_COMPARISON:
         return {**case, "expanded_metrics": True, "reference_claims": arm == "reference"}
+    if comparison.name == "bound":
+        return {
+            **case,
+            "expanded_metrics": True,
+            "reference_claims": "bound" if arm == "bound" else False,
+        }
     return {**case, "expanded_metrics": arm == "expanded"}
 
 
@@ -157,7 +177,9 @@ def preflight(root, directory, description, comparison=METRIC_COMPARISON):
         "pairs": comparison.count,
     }:
         raise ValueError("paired mock rehearsal incomplete")
-    scoring_inputs(root, root / comparison.holdout, count=comparison.count)
+    scoring_inputs(
+        root, root / comparison.holdout, count=comparison.count, dataset=comparison.dataset
+    )
     verify_scorer(root / ev.TOOLS)
 
 
@@ -433,6 +455,7 @@ def score(root, directory, comparison=METRIC_COMPARISON):
         summary[arm] = {
             **ev.public_summary(outcomes[arm]),
             "score": scored["summary"],
+            "rank_count_histogram": dict(Counter(len(row["top5"]) for row in scored["cases"])),
         }
         rows[arm] = scored["cases"]
     current, expanded = comparison.arms
@@ -449,10 +472,17 @@ def main():
     modes = parser.add_mutually_exclusive_group(required=True)
     for mode in ("mock", "prepare-live", "run-live", "recover-unsent", "score"):
         modes.add_argument("--" + mode, action="store_true")
-    parser.add_argument("--comparison", choices=("metrics", "references"), default="metrics")
+    parser.add_argument(
+        "--comparison", choices=("metrics", "references", "bound"), default="metrics"
+    )
+    parser.add_argument("--bound-count", type=int, choices=(10, 20), default=10)
     args = parser.parse_args()
     root = ev.ROOT
-    comparison = REFERENCE_COMPARISON if args.comparison == "references" else METRIC_COMPARISON
+    comparison = {
+        "metrics": METRIC_COMPARISON,
+        "references": REFERENCE_COMPARISON,
+        "bound": replace(BOUND_COMPARISON, count=args.bound_count),
+    }[args.comparison]
     directory = root / comparison.directory
     try:
         ev.private_directory(root / "pilot-private-results")

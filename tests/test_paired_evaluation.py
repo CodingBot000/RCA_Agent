@@ -32,6 +32,15 @@ def test_reference_pair_keeps_same_expanded_evidence_and_budget():
     assert p.case_budget.max_cost_usd * 2 * design.count == Decimal("0.50")
 
 
+def test_bound_pair_changes_only_the_citation_mode():
+    design = paired.BOUND_COMPARISON
+    a = paired.case_variant({"case_id": "case"}, "literal", design)
+    b = paired.case_variant({"case_id": "case"}, "bound", design)
+    assert a == {**b, "reference_claims": False}
+    assert b["expanded_metrics"] and b["reference_claims"] == "bound"
+    assert design.dataset == "RE2-TT"
+
+
 def test_paired_scores_classify_each_case_in_the_same_sample():
     control = [
         {"case_id": "a", "service_rank": 1, "indicator_rank": None},

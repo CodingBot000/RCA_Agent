@@ -24,6 +24,22 @@ def test_official_export_normalizes_case_without_collapsing_candidates():
         normalize_exported_candidates(task)
 
 
+def test_train_ticket_mapping_keeps_source_prefix_separate():
+    mapping = [{"phase_id": "p", "official_id": "o"}]
+    selected = [
+        {
+            "case_id": "p",
+            "source_case": "re2tt_svc_cpu_1",
+            "root_cause_service": "svc",
+            "fault": "cpu",
+        }
+    ]
+    answers = [{"case_id": "o", "source": "svc_cpu/1"}]
+    validate_bindings(mapping, selected, answers, count=1, dataset="RE2-TT")
+    with pytest.raises(ContractError, match="source does not match labels"):
+        validate_bindings(mapping, selected, answers, count=1, dataset="RE2-OB")
+
+
 def _id(i):
     return f"re2-ob-v2-{i:032x}"
 
@@ -162,10 +178,10 @@ def test_export_and_score_end_to_end_without_network(tmp_path, monkeypatch):
             (case / name).write_text("123")
     monkeypatch.setattr(compat, "_official_check", lambda source: None)
     monkeypatch.setattr(
-        compat, "validate_private_sample", lambda path, *, count: (selection[:count], key)
+        compat, "validate_private_sample", lambda path, *, count, dataset: (selection[:count], key)
     )
     monkeypatch.setattr(
-        compat, "export_blind", lambda raw, out, *, count: shutil.copytree(raw, out)
+        compat, "export_blind", lambda raw, out, *, count, dataset: shutil.copytree(raw, out)
     )
     monkeypatch.setattr(compat, "_csv_from_parquet", lambda src, dst: dst.write_text("mock csv"))
 

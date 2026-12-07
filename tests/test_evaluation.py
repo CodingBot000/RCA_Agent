@@ -7,6 +7,7 @@ import pytest
 
 from rca_agent import evaluation as ev
 from rca_agent import evaluation_scoring
+from rca_agent.contracts import RCAInput
 from rca_agent.docker_integration import validate_evaluation_artifact
 from rca_agent.ipc_protocol import IPCError
 
@@ -195,3 +196,54 @@ def test_recheck_uses_remaining_development_budget(tmp_path, monkeypatch):
     )
     assert recheck.case_budget.max_cost_usd == ev.Decimal("0.048359")
     assert holdout.case_budget.max_cost_usd == ev.Decimal("0.05")
+
+
+def test_scoring_translates_only_the_official_latency_equivalences():
+    from rca_agent.phase1 import case_id
+
+    cid = case_id(b"x" * 32, "test", "fixture")
+    official = {
+        "candidate_services": ["api", "db"],
+        "candidate_indicators": ["api_latency", "db_latency"],
+    }
+    phase = RCAInput.parse(
+        {
+            "case_id": cid,
+            "candidates": ["api_latency-90", "db_latency-50"],
+            "evidence": [{"id": "metadata", "content": "blind"}],
+        }
+    )
+    evidence = ["metrics", "logs", "traces"]
+    artifact = {
+        "failure": "",
+        "history": [
+            {
+                "observation": {
+                    "source": source,
+                    "case_id": cid,
+                    "records": [{"value": 1}],
+                    "evidence_id": source,
+                }
+            }
+            for source in evidence
+        ],
+        "result": {
+            "case_id": cid,
+            "tool_calls": [],
+            "ranking": [
+                {"candidate": "api_latency-90", "evidence_ids": ["metrics"], "explanation": "hit"},
+                {
+                    "candidate": "db_latency-50",
+                    "evidence_ids": ["metrics"],
+                    "explanation": "support",
+                },
+            ],
+        },
+    }
+    assert evaluation_scoring.checked_ranks(artifact, cid, official, phase_task=phase) == [
+        "api_latency",
+        "db",
+    ]
+    artifact["result"]["ranking"][1]["candidate"] = "db_latency-90"
+    with pytest.raises(ValueError, match="unknown candidate"):
+        evaluation_scoring.checked_ranks(artifact, cid, official, phase_task=phase)

@@ -84,6 +84,7 @@ class OpenAIProvider:
     def complete(self, request: PreparedRequest) -> ProviderResult:
         common, output_type = self._common(request)
         payload = request.payload()
+        counted = None
         try:
             raw = self.client.responses.with_raw_response.parse(
                 **common,
@@ -92,15 +93,30 @@ class OpenAIProvider:
                 service_tier="default",
                 max_output_tokens=request.max_output_tokens,
             )
-            raw_usage = raw.http_response.json().get("usage")
+            body = raw.http_response.json()
+            raw_usage = body.get("usage")
             if not isinstance(raw_usage, dict) or any(
                 type(raw_usage.get(key)) is not int or raw_usage[key] < 0
                 for key in ("input_tokens", "output_tokens", "total_tokens")
             ):
                 return ProviderResult(None, None, "usage_unavailable")
+            inp, out = raw_usage["input_tokens"], raw_usage["output_tokens"]
+            if raw_usage["total_tokens"] != inp + out:
+                return ProviderResult(None, None, "usage_unavailable")
+            counted = Usage(inp, out, self.pricing.cost(inp, out))
+            if body.get("status") == "incomplete":
+                details = body.get("incomplete_details")
+                reason = (
+                    "output_token_limit"
+                    if (isinstance(details, dict) and details.get("reason") == "max_output_tokens")
+                    else "provider_error"
+                )
+                return ProviderResult(None, counted, reason)
             response = raw.parse()
         except Exception:  # noqa: BLE001 - no provider error body may escape
-            return ProviderResult(None, None, "provider_error")
+            return ProviderResult(
+                None, counted, "invalid_model_response" if counted else "provider_error"
+            )
         usage = response.usage
         if usage is None:
             return ProviderResult(None, None, "usage_unavailable")
@@ -114,7 +130,8 @@ class OpenAIProvider:
             or usage.total_tokens != inp + out
         ):
             return ProviderResult(None, None, "usage_unavailable")
-        counted = Usage(inp, out, self.pricing.cost(inp, out))
+        if (inp, out) != (counted.input_tokens, counted.output_tokens):
+            return ProviderResult(None, None, "usage_unavailable")
         if response.status != "completed" or response.output_parsed is None:
             return ProviderResult(None, counted, "provider_error")
         parsed = response.output_parsed

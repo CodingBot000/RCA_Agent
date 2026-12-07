@@ -13,6 +13,8 @@ import httpx
 from rca_agent.egress_policy import validate_destination
 from rca_agent.graph import Limits, ObservationLimits, run_agent
 from rca_agent.ipc_protocol import (
+    EvidenceValidationError,
+    IPCError,
     ReplayCache,
     validate_model_payload,
     validate_request,
@@ -28,6 +30,7 @@ from rca_agent.model_broker import (
     ProviderResult,
     Usage,
 )
+from rca_agent.multi_evidence import is_bundle
 from rca_agent.openai_provider import OpenAIProvider
 from rca_agent.secure_uds import ChannelClient, Credentials, serve
 from rca_agent.telemetry import EvidenceRegistry, TelemetryTools
@@ -128,6 +131,26 @@ class MockAPI:
             observations = data["observations"]
             if not set(self.signals) <= {item["source"] for item in observations}:
                 content = {"hypotheses": []}
+            elif is_bundle(observations):
+                metrics = observations[0]
+                content = {
+                    "hypotheses": [
+                        {
+                            "candidate": row["candidate"],
+                            "explanation": "offline comparison",
+                            "evidence_ids": [metrics["evidence_id"]],
+                            "claims": [
+                                {
+                                    "evidence_id": metrics["evidence_id"],
+                                    "record_index": index,
+                                    "field": "observed_value",
+                                    "value": row["observed_value"],
+                                }
+                            ],
+                        }
+                        for index, row in enumerate(metrics["records"])
+                    ]
+                }
             else:
                 candidate = data["context"]["candidates"][0]
                 claims = []
@@ -359,14 +382,19 @@ def broker(config):
                 validate_response(request, response, identity=identity)
                 cache.store(request, response)
             _write(response, MAXIMUM)
-        except Exception:  # noqa: BLE001 - no telemetry or exception text across IPC
+        except Exception as exc:  # noqa: BLE001 - no telemetry or exception text across IPC
+            failure = ledger.failure
+            if isinstance(exc, EvidenceValidationError):
+                failure = "evidence_validation_failed"
+            elif isinstance(exc, IPCError) and not failure:
+                failure = "invalid_model_response"
             _write(
                 {
                     "type": "error",
                     "reason": "broker_failed",
                     "calls": ledger.summary()["calls"],
                     "channel_failure": client.failure,
-                    "ledger_failure": ledger.failure,
+                    "ledger_failure": failure,
                     "settled_usage": {
                         key: ledger.summary()[key]
                         for key in ("input_tokens", "output_tokens", "total_tokens", "cost_usd")
@@ -412,6 +440,7 @@ def agent(config):
         three_signals=config.get("three_signals") is True,
         evidence_review=config.get("evidence_review") is True,
         review_indicator=config.get("review_indicator"),
+        multi_review=config.get("multi_review") is True,
     )
     observed = sorted(
         {

@@ -28,6 +28,7 @@ from rca_agent.integrated_worker import IDENTITY, MAXIMUM
 from rca_agent.ipc_protocol import IPCError, ReplayCache, validate_request, validate_response
 from rca_agent.ipc_runner import ExecutionCounters, FrameReader, FrameWriter, IPCConfig
 from rca_agent.model_broker import Budget, Pricing
+from rca_agent.multi_evidence import SIGNALS, build_bundle, bundle_arguments
 from rca_agent.telemetry import EvidenceRegistry, TelemetryTools
 
 IMAGE = "rca-offline:phase4b3b"
@@ -295,6 +296,34 @@ def blind_file_hashes(case):
     return hashes
 
 
+def validate_bundle(request, context, maximum, bundle):
+    payload = request["payload"]
+    observations = payload["observations"]
+    args = bundle_arguments(CaseContext(**context), maximum)
+    if payload["phase"] != "hypothesize" or tuple(o["source"] for o in observations) != SIGNALS:
+        raise IPCError("invalid multi-candidate request")
+    for observation in observations:
+        rows = bundle[observation["source"]]
+        content = {
+            "source": observation["source"],
+            "call_id": observation["call_id"],
+            **args,
+            "records": rows,
+            "truncated": True,
+        }
+        digest = hashlib.sha256(
+            json.dumps(content, sort_keys=True, ensure_ascii=False, allow_nan=False).encode()
+        ).hexdigest()
+        if (
+            observation["case_id"] != context["case_id"]
+            or observation["arguments"] != args
+            or observation["records"] != rows
+            or observation["truncated"] is not True
+            or observation["evidence_id"] != digest
+        ):
+            raise IPCError("multi-candidate observations changed")
+
+
 def validate_evaluation_artifact(message, exchange):
     """Bind successful private rankings to the observations and validated model response."""
     result = message["result"]
@@ -353,10 +382,14 @@ def run_session(
     if evidence_review and not three_signals:
         raise ValueError("evidence review requires three initial signals")
     review_indicator = None
+    multi_review = False
     if evaluation_case is not None:
         if not evidence_review or case_id != evaluation_case["case_id"]:
             raise ValueError("invalid evaluation case binding")
-        review_indicator = evaluation_case["indicator"]
+        multi_review = evaluation_case.get("multi_review") is True
+        review_indicator = evaluation_case.get("indicator")
+        if not multi_review and review_indicator is None:
+            raise ValueError("missing evaluation indicator")
     if runtime is not None and (
         extension is None or getattr(extension, "production", False) is not True
     ):
@@ -396,7 +429,7 @@ def run_session(
             case_id, context = stage_blind(blind, blind_source, case_id)
             if evaluation_case is not None and (
                 blind_file_hashes(blind / case_id) != evaluation_case["files"]
-                or review_indicator not in context["candidates"]
+                or (not multi_review and review_indicator not in context["candidates"])
             ):
                 raise ValueError("evaluation case changed")
             private = []
@@ -415,6 +448,11 @@ def run_session(
                 if runtime is not None
                 else (5 if evidence_review else 1)
             )
+            bundle = (
+                build_bundle(blind / case_id, CaseContext(**context), seed_rows)
+                if multi_review
+                else None
+            )
             common = {
                 "case_id": case_id,
                 "case_budget": {**asdict(b), "max_cost_usd": str(b.max_cost_usd)},
@@ -428,6 +466,7 @@ def run_session(
                 "three_signals": three_signals,
                 "evidence_review": evidence_review,
                 "review_indicator": review_indicator,
+                "multi_review": multi_review,
             }
             if runtime is not None:
                 common.update(runtime.public_role_config())
@@ -767,13 +806,16 @@ print('wrong_uid_denied')
                 if three_signals and previous is None:
                     if seeded:
                         raise IPCError("only one model request is allowed in this trial")
-                    validate_three_signals(
-                        message,
-                        context,
-                        seed_rows,
-                        evidence_review=evidence_review,
-                        indicator=review_indicator,
-                    )
+                    if multi_review:
+                        validate_bundle(message, context, seed_rows, bundle)
+                    else:
+                        validate_three_signals(
+                            message,
+                            context,
+                            seed_rows,
+                            evidence_review=evidence_review,
+                            indicator=review_indicator,
+                        )
                     counters.tool_calls[case_id] = 3
                     seeded = True
                 if previous is None:

@@ -4,7 +4,7 @@ import hashlib
 import json
 import math
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from typing import Any, Protocol, TypedDict
 
 import pyarrow.compute as pc
@@ -14,6 +14,7 @@ from langsmith import tracing_context
 
 from rca_agent.contracts import RCAResult
 from rca_agent.model_broker import BrokerFailure
+from rca_agent.multi_evidence import SIGNALS, build_bundle, bundle_arguments, verify_hypotheses
 from rca_agent.telemetry import TelemetryTools, metric_peak_key
 
 
@@ -201,6 +202,7 @@ def run_agent(
     three_signals: bool = False,
     evidence_review: bool = False,
     review_indicator: str | None = None,
+    multi_review: bool = False,
 ) -> dict[str, Any]:
     """No network/model calls; reasoning and tools are supplied by the caller."""
     if (
@@ -211,6 +213,8 @@ def run_agent(
         raise TypeError("TelemetryTools, Limits and ObservationLimits required")
     if (evidence_review and not three_signals) or (review_indicator and not evidence_review):
         raise ValueError("evidence review requires three initial signals")
+    if multi_review and (not three_signals or review_indicator is not None):
+        raise ValueError("multi-candidate review requires its own three-signal selection")
     budget_limits = getattr(reasoner, "execution_limits", None)
     if callable(budget_limits):
         allowed_calls, allowed_iterations = budget_limits()
@@ -251,7 +255,7 @@ def run_agent(
     observed: dict[str, str] = {}
     observations: dict[str, Observation] = {}
 
-    def execute_query(s: State, request: dict, iteration: int):
+    def execute_query(s: State, request: dict, iteration: int, bundle_rows=None):
         if s["calls"] >= limits.max_tool_calls:
             return {"failure": "tool_call_limit", "iterations": iteration}
         calls = s["calls"] + 1
@@ -267,7 +271,11 @@ def run_agent(
             if method is None:
                 raise ValueError("unknown tool")
             args = {k: v for k, v in request.items() if k != "kind"}
-            response = method(case_id=tools.task.case_id, **args)
+            response = (
+                method(case_id=tools.task.case_id, **args)
+                if bundle_rows is None
+                else tools.record_bundle(kind, args, bundle_rows)
+            )
             record = {
                 "kind": kind,
                 "call_id": response.call_id,
@@ -292,7 +300,14 @@ def run_agent(
                     or content.get("source") != kind
                     or any(
                         content.get(field) != args.get(field)
-                        for field in ("service", "start", "end", "contrast", "anchor")
+                        for field in (
+                            "service",
+                            "start",
+                            "end",
+                            "contrast",
+                            "anchor",
+                            "multi_review",
+                        )
                     )
                     or content.get("truncated") != response.truncated
                 ):
@@ -348,6 +363,23 @@ def run_agent(
         return result
 
     def collect_signals(s: State):
+        if multi_review:
+            if limits.max_tool_calls < len(SIGNALS):
+                return {"failure": "tool_call_limit"}
+            try:
+                bundle = build_bundle(tools.case, context, observation_limits.max_records)
+            except (ValueError, OSError, KeyError, TypeError):
+                return {"failure": "seed_evidence_unavailable"}
+            args = bundle_arguments(context, observation_limits.max_records)
+            state = s
+            for kind in SIGNALS:
+                updates = execute_query(
+                    state, {"kind": kind, **args}, s["iterations"], bundle[kind]
+                )
+                if updates["failure"]:
+                    return updates
+                state = {**state, **updates}
+            return updates
         requests = initial_signal_queries(
             context,
             observation_limits.max_records,
@@ -457,8 +489,15 @@ def run_agent(
                     valid = False
                     break
         failure = ""
-        if evidence_review and not s["hypotheses"]:
+        if valid and multi_review:
+            try:
+                verify_hypotheses(s["hypotheses"], [asdict(o) for o in observations.values()])
+            except ValueError:
+                valid = False
+        if (evidence_review or multi_review) and not s["hypotheses"]:
             failure = "empty_hypotheses"
+        elif not valid and multi_review:
+            failure = "evidence_validation_failed"
         elif not valid and three_signals:
             failure = "invalid_or_insufficient_evidence"
         elif not valid:

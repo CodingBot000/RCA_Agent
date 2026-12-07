@@ -141,7 +141,7 @@ class SessionProvider:
         before = case.summary()
         try:
             content = case.request(payload)
-        except BrokerFailure:
+        except BrokerFailure as exc:
             after = case.summary()
             if case.blocked:
                 raise
@@ -150,9 +150,10 @@ class SessionProvider:
                 after["output_tokens"] - before["output_tokens"],
                 Decimal(after["cost_usd"]) - Decimal(before["cost_usd"]),
             )
-            return ProviderResult(
-                None, usage, "retryable" if case._last_retryable else "nonretryable"
-            )
+            reason = "retryable" if case._last_retryable else "nonretryable"
+            if exc.reason in {"output_token_limit", "invalid_model_response"}:
+                reason = exc.reason
+            return ProviderResult(None, usage, reason)
         after = case.summary()
         usage = Usage(
             after["input_tokens"] - before["input_tokens"],

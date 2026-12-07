@@ -116,10 +116,12 @@ def checked_ranks(artifact, case_id, official_task):
     return [rank.candidate for rank in result.ranking]
 
 
-def scoring_inputs(root):
+def scoring_inputs(root, holdout=None):
     """Check scoring layout without reading real answers or mappings."""
     blind = root / "phase1-data/official-blind-private-v2"
     evaluator = root / "phase1-data/official-evaluator-private-v2"
+    if holdout is not None:
+        blind, evaluator = holdout / "official-blind", holdout / "evaluator"
     info = evaluator.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("unsafe evaluator directory")
@@ -131,7 +133,7 @@ def scoring_inputs(root):
     return blind, evaluator
 
 
-def score_batch(root, directory, tools, finish, plan, *, finish_path=None):
+def score_batch(root, directory, tools, finish, plan, *, finish_path=None, holdout=None):
     """Open real answers only after the host's immutable terminal record exists."""
     if finish != private_read(finish_path or directory / "finished.json") or finish[
         "status"
@@ -140,7 +142,7 @@ def score_batch(root, directory, tools, finish, plan, *, finish_path=None):
         "STOPPED",
     }:
         raise ValueError("evaluation is not sealed")
-    blind, evaluator = scoring_inputs(root)
+    blind, evaluator = scoring_inputs(root, holdout)
     mapping = json.loads((evaluator / "id-map.json").read_text())
     selection = json.loads((evaluator / "selection.json").read_text())
     answer_path = evaluator / "re2-ob.answers.jsonl"

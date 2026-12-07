@@ -364,6 +364,8 @@ class OfflineBroker:
                     self._last_retryable = result.error == "retryable"
                 if result.error == "retryable" and attempt < self.budget.max_retries:
                     continue
+                if result.error in {"output_token_limit", "invalid_model_response"}:
+                    self._fail(result.error)
                 self._fail("provider_error")
             if not isinstance(result.content, str):
                 self._fail("invalid_provider_response", block=True)

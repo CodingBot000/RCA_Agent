@@ -411,6 +411,7 @@ def agent(config):
         seed_metrics=config.get("seed_metrics") is True,
         three_signals=config.get("three_signals") is True,
         evidence_review=config.get("evidence_review") is True,
+        review_indicator=config.get("review_indicator"),
     )
     observed = sorted(
         {

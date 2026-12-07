@@ -258,7 +258,7 @@ def validate_seed(request, context):
         raise IPCError("invalid initial evidence")
 
 
-def validate_three_signals(request, context, max_records, *, evidence_review=False):
+def validate_three_signals(request, context, max_records, *, evidence_review=False, indicator=None):
     payload = request["payload"]
     rows = payload["observations"]
     if payload["phase"] != "hypothesize" or len(rows) != 3:
@@ -267,11 +267,11 @@ def validate_three_signals(request, context, max_records, *, evidence_review=Fal
     anchor = None
     if evidence_review:
         try:
-            anchor = metric_peak_time(case, rows[0]["records"])
+            anchor = metric_peak_time(case, rows[0]["records"], indicator)
         except ValueError:
             raise IPCError("invalid reviewed metric observation") from None
     expected = initial_signal_queries(
-        case, max_records, evidence_review=evidence_review, anchor=anchor
+        case, max_records, evidence_review=evidence_review, anchor=anchor, indicator=indicator
     )
     for observation, query in zip(rows, expected, strict=True):
         arguments = {key: value for key, value in query.items() if key != "kind"}
@@ -282,6 +282,40 @@ def validate_three_signals(request, context, max_records, *, evidence_review=Fal
             or not 1 <= len(observation["records"]) <= max_records
         ):
             raise IPCError("invalid initial observation")
+
+
+def blind_file_hashes(case):
+    hashes = {}
+    for name in ("task.json", "metrics.parquet", "logs.parquet", "traces.parquet"):
+        path = case / name
+        if path.is_symlink() or not path.is_file() or path.stat().st_nlink != 1:
+            raise ValueError("unsafe evaluation input")
+        with path.open("rb") as source:
+            hashes[name] = hashlib.file_digest(source, "sha256").hexdigest()
+    return hashes
+
+
+def validate_evaluation_artifact(message, exchange):
+    """Bind successful private rankings to the observations and validated model response."""
+    result = message["result"]
+    if result is None:
+        return
+    if exchange is None:
+        raise IPCError("evaluation artifact without model response")
+    request, response = exchange
+    payload = request["payload"]
+    observed = [row.get("observation") for row in message["history"]]
+    rankings = [
+        {k: h[k] for k in ("candidate", "explanation", "evidence_ids")}
+        for h in json.loads(response["content"])["hypotheses"]
+    ]
+    if (
+        observed != payload["observations"]
+        or result["case_id"] != payload["context"]["case_id"]
+        or not rankings
+        or result["ranking"] != rankings
+    ):
+        raise IPCError("evaluation artifact differs from model exchange")
 
 
 def run_session(
@@ -296,6 +330,7 @@ def run_session(
     seed_metrics=False,
     three_signals=False,
     evidence_review=False,
+    evaluation_case=None,
 ):
     if fault not in {
         "none",
@@ -317,6 +352,11 @@ def run_session(
         raise ValueError("faults forbidden in live execution")
     if evidence_review and not three_signals:
         raise ValueError("evidence review requires three initial signals")
+    review_indicator = None
+    if evaluation_case is not None:
+        if not evidence_review or case_id != evaluation_case["case_id"]:
+            raise ValueError("invalid evaluation case binding")
+        review_indicator = evaluation_case["indicator"]
     if runtime is not None and (
         extension is None or getattr(extension, "production", False) is not True
     ):
@@ -354,6 +394,11 @@ def run_session(
             root = Path(tmp)
             blind = root / "blind"
             case_id, context = stage_blind(blind, blind_source, case_id)
+            if evaluation_case is not None and (
+                blind_file_hashes(blind / case_id) != evaluation_case["files"]
+                or review_indicator not in context["candidates"]
+            ):
+                raise ValueError("evaluation case changed")
             private = []
             for label in ("answer", "mapping", "key"):
                 path = root / label
@@ -382,6 +427,7 @@ def run_session(
                 "seed_metrics": seed_metrics,
                 "three_signals": three_signals,
                 "evidence_review": evidence_review,
+                "review_indicator": review_indicator,
             }
             if runtime is not None:
                 common.update(runtime.public_role_config())
@@ -569,6 +615,7 @@ print('wrong_uid_denied')
             counters = ExecutionCounters(cfg)
             unique = transmitted = 0
             last_metadata = None
+            evaluation_exchange = None
             seeded = False
             for _ in range(
                 (2 * total.max_calls + 3)
@@ -599,6 +646,8 @@ print('wrong_uid_denied')
                         raise IPCError("unexpected private artifact")
                     from rca_agent.private_artifact import write_artifact
 
+                    if evaluation_case is not None:
+                        validate_evaluation_artifact(message, evaluation_exchange)
                     write_artifact(private_output, message)
                     continue
                 if message.get("type") == "done":
@@ -719,7 +768,11 @@ print('wrong_uid_denied')
                     if seeded:
                         raise IPCError("only one model request is allowed in this trial")
                     validate_three_signals(
-                        message, context, seed_rows, evidence_review=evidence_review
+                        message,
+                        context,
+                        seed_rows,
+                        evidence_review=evidence_review,
+                        indicator=review_indicator,
                     )
                     counters.tool_calls[case_id] = 3
                     seeded = True
@@ -740,7 +793,22 @@ print('wrong_uid_denied')
                         result["status"] = "ANALYSIS_FAILED"
                         result["live"] = "AUTHORIZED_RUN"
                     break
-                validate_response(message, response, identity=identity)
+                try:
+                    validate_response(message, response, identity=identity)
+                except IPCError:
+                    if evaluation_case is None or runtime is None or private_output is None:
+                        raise
+                    from rca_agent.private_artifact import write_artifact
+
+                    write_artifact(private_output, {"type": "evaluation_model_response_rejected"})
+                    result = {
+                        "status": "ANALYSIS_FAILED",
+                        "failure_type": "invalid_model_response",
+                        "usage_status": "JOURNAL_REQUIRED",
+                    }
+                    break
+                if evaluation_case is not None:
+                    evaluation_exchange = (message, response)
                 last_metadata = response["metadata"]
                 if previous is not None and previous != response:
                     raise IPCError("replay mismatch")

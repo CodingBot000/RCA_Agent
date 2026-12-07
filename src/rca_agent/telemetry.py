@@ -139,6 +139,26 @@ class TelemetryTools:
         self.case, self.task, self.registry = case, task, registry
         self.services = {x.split("_", 1)[0] for x in task.candidates}
 
+    def shared_signal_services(self, start: int, end: int) -> set[str]:
+        """Find eligible services using only service columns in the case time window."""
+        eligible = self.services.copy()
+        for name, time, service, scale in (
+            ("logs", "timestamp", "container_name", 1),
+            ("traces", "startTime", "serviceName", 1_000_000),
+        ):
+            path = self.case / f"{name}.parquet"
+            if path.is_symlink() or not path.is_file():
+                raise ContractError("unsafe signal file")
+            filters = (ds.field(time) >= start * scale) & (ds.field(time) < end * scale)
+            scanner = ds.dataset(path).scanner(columns=[service], filter=filters, batch_size=4096)
+            seen = set()
+            for batch in scanner.to_batches():
+                seen.update(pc.unique(batch[service]).to_pylist())
+                if eligible <= seen:
+                    break
+            eligible &= seen
+        return eligible
+
     def query_metrics(
         self,
         case_id: str,

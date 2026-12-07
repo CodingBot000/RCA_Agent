@@ -57,12 +57,14 @@ MULTI_DIRECTORY = Path("pilot-private-results/evaluation-re2ob-20-v2")
 DEV_DIRECTORY = Path("pilot-private-results/multi-candidate-development")
 RECHECK_DIRECTORY = Path("pilot-private-results/multi-candidate-development-recheck")
 REFERENCE_DIRECTORY = Path("pilot-private-results/reference-claims-development")
+REFERENCE_RECHECK_DIRECTORY = Path("pilot-private-results/reference-claims-recheck")
 DEV = Path("development-data/pilot-v1/cases")
 TOOLS = Path("pilot-private-results/evaluation-tools")
 PILOT_CONFIG = Path("configs/pilot-preflight-v0.8.json")
 MULTI_CONFIG = Path("configs/multi-candidate-review.json")
-DEVELOPMENT_SCOPES = {"development", "development-recheck", "reference-development"}
-COMPARISON_SCOPES = {"development-recheck", "holdout", "reference-development"}
+REFERENCE_SCOPES = {"reference-development", "reference-recheck"}
+DEVELOPMENT_SCOPES = {"development", "development-recheck"} | REFERENCE_SCOPES
+COMPARISON_SCOPES = {"development-recheck", "holdout"} | REFERENCE_SCOPES
 
 
 def output_limit(root):
@@ -122,6 +124,7 @@ def blind_source(root, scope):
             "development": DEV,
             "development-recheck": DEV,
             "reference-development": DEV,
+            "reference-recheck": DEV,
         }[scope]
     )
 
@@ -162,7 +165,7 @@ def describe(root, scope="baseline"):
         binding["multi_config_digest"] = digest(root / MULTI_CONFIG)
         for case in planned:
             case["output_tokens"] = output_limit(root)
-            if scope == "reference-development":
+            if scope in REFERENCE_SCOPES:
                 case.update(expanded_metrics=True, reference_claims=True)
     return {
         **binding,
@@ -221,12 +224,19 @@ def runtime_profile(root, scope="baseline"):
         raise ValueError("evaluation policy changed")
     cap = output_limit(root) if scope in COMPARISON_SCOPES else values["output_tokens_per_call"]
     cost = CASE_COST
-    if scope in {"development-recheck", "reference-development"}:
+    if scope == "development-recheck" or scope in REFERENCE_SCOPES:
         used = verify_failed_development(root)
         cost -= used
-    if scope == "reference-development":
+    if scope in REFERENCE_SCOPES:
         cost -= verified_development_cost(
             root, RECHECK_DIRECTORY, status="LIVE_COMPLETED", failure=""
+        )
+    if scope == "reference-recheck":
+        cost -= verified_development_cost(
+            root,
+            REFERENCE_DIRECTORY,
+            status="ANALYSIS_FAILED",
+            failure="evidence_reference_invalid",
         )
     budget = replace(
         Budget(**values, max_cost_usd=cost),
@@ -666,6 +676,7 @@ def main():
             "development",
             "development-recheck",
             "reference-development",
+            "reference-recheck",
             "holdout",
         ),
         default="baseline",
@@ -680,6 +691,7 @@ def main():
                 "development": DEV_DIRECTORY,
                 "development-recheck": RECHECK_DIRECTORY,
                 "reference-development": REFERENCE_DIRECTORY,
+                "reference-recheck": REFERENCE_RECHECK_DIRECTORY,
                 "holdout": MULTI_DIRECTORY,
             }[args.scope]
         )

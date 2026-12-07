@@ -75,7 +75,7 @@ def sample():
     hypothesis = {
         "candidate": "api_cpu",
         "explanation": "candidate-local evidence",
-        "claims": [{"evidence_id": METRIC_ID, "record_index": 0, "field": "observed_value"}],
+        "claims": [{"evidence_id": "metrics", "record_index": 0, "field": "observed_value"}],
     }
     return payload, {"hypotheses": [hypothesis]}
 
@@ -132,12 +132,9 @@ def test_reference_resolves_exact_value_and_hosts_checked_artifact():
 @pytest.mark.parametrize(
     ("change", "error"),
     [
-        ({"evidence_id": "f" * 64}, "evidence_reference_invalid"),
-        ({"record_index": 3}, "evidence_reference_invalid"),
-        ({"field": "missing"}, "evidence_reference_invalid"),
+        ({"record_index": 1}, "evidence_row_invalid"),
+        ({"field": "baseline_value"}, "evidence_field_invalid"),
         ({"field": "alternative_1_observed_value"}, "evidence_candidate_mismatch"),
-        ({"evidence_id": "b" * 64, "field": "available"}, "evidence_candidate_mismatch"),
-        ({"evidence_id": "c" * 64, "field": "duration"}, "evidence_claim_missing"),
     ],
 )
 def test_reference_retains_candidate_and_field_validation(change, error):
@@ -147,7 +144,18 @@ def test_reference_retains_candidate_and_field_validation(change, error):
         validate_response(*exchange(payload, data))
 
 
-@pytest.mark.parametrize("change", [{"value": 1.0}, {"record_index": True}, {"record_index": -1}])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"value": 1.0},
+        {"record_index": True},
+        {"record_index": -1},
+        {"record_index": 3},
+        {"evidence_id": "f" * 64},
+        {"field": "missing"},
+        {"evidence_id": "logs"},
+    ],
+)
 def test_reference_output_schema_rejects_model_supplied_value_and_invalid_index(change):
     payload, data = sample()
     data["hypotheses"][0]["claims"][0].update(change)
@@ -171,11 +179,23 @@ def test_only_reference_contract_eliminates_number_type_mismatch():
     old["instruction"] = model_instruction(old["observations"])
     output = deepcopy(canonical)
     output["hypotheses"][0]["evidence_ids"] = [METRIC_ID]
+    output["hypotheses"][0]["claims"][0]["evidence_id"] = METRIC_ID
     output["hypotheses"][0]["claims"][0]["value"] = 1
     validate_model_payload(old)
     with pytest.raises(EvidenceValidationError, match="evidence_type_mismatch"):
         validate_response(*exchange(old, output))
     validate_response(*exchange(payload, canonical))
+
+
+def test_alternative_reference_is_mapped_to_original_evidence_id():
+    payload, data = sample()
+    hypothesis = data["hypotheses"][0]
+    hypothesis["candidate"] = "api_mem"
+    hypothesis["claims"][0]["field"] = "alternative_1_observed_value"
+    validate_response(*exchange(payload, data))
+    (result,) = resolve_reference_response(payload, data)
+    assert result["claims"][0]["evidence_id"] == METRIC_ID
+    assert type(result["claims"][0]["value"]) is float and result["claims"][0]["value"] == 2.0
 
 
 def test_count_and_completion_use_the_same_closed_reference_schema():

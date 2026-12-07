@@ -14,7 +14,13 @@ from rca_agent import evaluation as ev
 from rca_agent.docker_integration import blind_file_hashes, run_session, source_hash
 from rca_agent.evaluation_scoring import score_batch, scoring_inputs, verify_scorer
 from rca_agent.graph import CaseContext
-from rca_agent.holdout import BOUND_HOLDOUT, PAIRED_HOLDOUT, REFERENCE_COUNT, REFERENCE_HOLDOUT
+from rca_agent.holdout import (
+    BOUND_HOLDOUT,
+    NETWORK_HOLDOUT,
+    PAIRED_HOLDOUT,
+    REFERENCE_COUNT,
+    REFERENCE_HOLDOUT,
+)
 from rca_agent.multi_evidence import build_bundle
 from rca_agent.phase1 import REVISION, validate_blind
 from rca_agent.pilot_recovery import verify_empty_journal
@@ -58,6 +64,17 @@ BOUND_COMPARISON = Comparison(
     "RE2-TT",
 )
 
+NETWORK_COMPARISON = Comparison(
+    "network",
+    NETWORK_HOLDOUT,
+    Path("pilot-private-results/paired-network-selection-v1"),
+    "network-paired",
+    ("current", "network"),
+    10,
+    10,
+    "RE2-TT",
+)
+
 
 def variants(ordinal, comparison=METRIC_COMPARISON):
     return comparison.arms if ordinal % 2 else comparison.arms[::-1]
@@ -84,6 +101,13 @@ def describe(root, comparison=METRIC_COMPARISON):
         or receipt["overlaps"] != 0
         or receipt["excluded_prior_sources"] < comparison.prior_sources
         or receipt.get("dataset", "RE2-OB") != comparison.dataset
+        or (
+            comparison == NETWORK_COMPARISON
+            and (
+                receipt.get("network_focus") is not True
+                or receipt.get("excluded_train_ticket_sources") != 10
+            )
+        )
     ):
         raise ValueError("paired holdout receipt invalid")
     blind = holdout / "blind"
@@ -102,6 +126,16 @@ def describe(root, comparison=METRIC_COMPARISON):
             r["candidate"] for r in expanded["metrics"]
         ] or frozen != blind_file_hashes(case):
             raise ValueError("paired primary candidates or input changed")
+        if comparison == NETWORK_COMPARISON:
+            enhanced = build_bundle(
+                case,
+                context,
+                profile.observation_limits.max_records,
+                expanded=True,
+                network_selection=True,
+            )
+            if any(expanded[signal][:2] != enhanced[signal][:2] for signal in expanded):
+                raise ValueError("network selection changed protected candidates")
         cases.append(
             {
                 "case_id": case.name,
@@ -131,6 +165,13 @@ def case_variant(case, arm, comparison=METRIC_COMPARISON):
         raise ValueError("unexpected comparison arm")
     if comparison == REFERENCE_COMPARISON:
         return {**case, "expanded_metrics": True, "reference_claims": arm == "reference"}
+    if comparison == NETWORK_COMPARISON:
+        return {
+            **case,
+            "expanded_metrics": True,
+            "reference_claims": "bound",
+            "network_selection": arm == "network",
+        }
     if comparison.name == "bound":
         return {
             **case,
@@ -473,7 +514,7 @@ def main():
     for mode in ("mock", "prepare-live", "run-live", "recover-unsent", "score"):
         modes.add_argument("--" + mode, action="store_true")
     parser.add_argument(
-        "--comparison", choices=("metrics", "references", "bound"), default="metrics"
+        "--comparison", choices=("metrics", "references", "bound", "network"), default="metrics"
     )
     parser.add_argument("--bound-count", type=int, choices=(10, 20), default=10)
     args = parser.parse_args()
@@ -482,6 +523,7 @@ def main():
         "metrics": METRIC_COMPARISON,
         "references": REFERENCE_COMPARISON,
         "bound": replace(BOUND_COMPARISON, count=args.bound_count),
+        "network": NETWORK_COMPARISON,
     }[args.comparison]
     directory = root / comparison.directory
     try:

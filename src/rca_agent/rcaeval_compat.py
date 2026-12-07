@@ -123,14 +123,18 @@ def _separate(*paths):
         raise ContractError("private and blind paths must be separate")
 
 
-def build_export(private, blind, evaluator, source, python, *, count=20, dataset="RE2-OB"):
+def build_export(
+    private, blind, evaluator, source, python, *, count=20, dataset="RE2-OB", network_focus=False
+):
     """Build official blind data, and put ID mapping and labels in evaluator only."""
     _separate(private, blind, evaluator)
     _official_check(source)
     if dataset not in {"RE2-OB", "RE2-TT"}:
         raise ContractError("unknown official dataset")
     official_dataset = dataset.lower()
-    mapping, key = validate_private_sample(private, count=count, dataset=dataset)
+    mapping, key = validate_private_sample(
+        private, count=count, dataset=dataset, network_focus=network_focus
+    )
     if blind.exists() or blind.is_symlink() or evaluator.exists() or evaluator.is_symlink():
         raise FileExistsError("output already exists")
     evaluator.mkdir(mode=0o700, parents=True)
@@ -139,7 +143,9 @@ def build_export(private, blind, evaluator, source, python, *, count=20, dataset
         source_root = stage / "source"
         source_root.mkdir()
         sanitized = stage / "sanitized"
-        export_blind(private / "raw", sanitized, count=count, dataset=dataset)
+        export_blind(
+            private / "raw", sanitized, count=count, dataset=dataset, network_focus=network_focus
+        )
         for row in mapping:
             case = sanitized / row["case_id"]
             if case.is_symlink() or not case.is_dir():

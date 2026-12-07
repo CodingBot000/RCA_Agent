@@ -205,6 +205,7 @@ def run_agent(
     multi_review: bool = False,
     expanded_metrics: bool = False,
     reference_claims: bool | str = False,
+    network_selection: bool = False,
 ) -> dict[str, Any]:
     """No network/model calls; reasoning and tools are supplied by the caller."""
     if (
@@ -221,6 +222,8 @@ def run_agent(
         raise ValueError("expanded metrics require multi-candidate review")
     if reference_claims and not expanded_metrics:
         raise ValueError("claim references require expanded metrics")
+    if network_selection and reference_claims != "bound":
+        raise ValueError("network selection requires bound claims")
     budget_limits = getattr(reasoner, "execution_limits", None)
     if callable(budget_limits):
         allowed_calls, allowed_iterations = budget_limits()
@@ -376,7 +379,11 @@ def run_agent(
                 return {"failure": "tool_call_limit"}
             try:
                 bundle = build_bundle(
-                    tools.case, context, observation_limits.max_records, expanded=expanded_metrics
+                    tools.case,
+                    context,
+                    observation_limits.max_records,
+                    expanded=expanded_metrics,
+                    network_selection=network_selection,
                 )
             except (ValueError, OSError, KeyError, TypeError):
                 return {"failure": "seed_evidence_unavailable"}

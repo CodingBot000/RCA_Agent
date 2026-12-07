@@ -470,6 +470,7 @@ def agent(config):
         multi_review=config.get("multi_review") is True,
         expanded_metrics=config.get("expanded_metrics") is True,
         reference_claims=config.get("reference_claims", False),
+        network_selection=config.get("network_selection") is True,
     )
     observed = sorted(
         {

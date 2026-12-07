@@ -390,6 +390,7 @@ def run_session(
     review_indicator = None
     multi_review = False
     expanded_metrics = False
+    network_selection = False
     reference_claims = False
     if evaluation_case is not None:
         if not evidence_review or case_id != evaluation_case["case_id"]:
@@ -397,6 +398,11 @@ def run_session(
         multi_review = evaluation_case.get("multi_review") is True
         expanded_metrics = evaluation_case.get("expanded_metrics") is True
         reference_claims = evaluation_case.get("reference_claims", False)
+        network_selection = evaluation_case.get("network_selection", False)
+        if type(network_selection) is not bool or (
+            network_selection and reference_claims != "bound"
+        ):
+            raise ValueError("network selection requires bound claims")
         if (
             reference_claims is not False
             and reference_claims is not True
@@ -476,7 +482,11 @@ def run_session(
             )
             bundle = (
                 build_bundle(
-                    blind / case_id, CaseContext(**context), seed_rows, expanded=expanded_metrics
+                    blind / case_id,
+                    CaseContext(**context),
+                    seed_rows,
+                    expanded=expanded_metrics,
+                    network_selection=network_selection,
                 )
                 if multi_review
                 else None
@@ -497,6 +507,7 @@ def run_session(
                 "multi_review": multi_review,
                 "expanded_metrics": expanded_metrics,
                 "reference_claims": reference_claims,
+                "network_selection": network_selection,
             }
             if runtime is not None:
                 common.update(runtime.public_role_config())

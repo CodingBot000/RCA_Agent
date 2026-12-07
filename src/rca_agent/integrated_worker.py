@@ -30,7 +30,7 @@ from rca_agent.model_broker import (
     ProviderResult,
     Usage,
 )
-from rca_agent.multi_evidence import is_bundle
+from rca_agent.multi_evidence import is_bundle, is_expanded
 from rca_agent.openai_provider import OpenAIProvider
 from rca_agent.secure_uds import ChannelClient, Credentials, serve
 from rca_agent.telemetry import EvidenceRegistry, TelemetryTools
@@ -133,22 +133,28 @@ class MockAPI:
                 content = {"hypotheses": []}
             elif is_bundle(observations):
                 metrics = observations[0]
+                expanded = is_expanded(observations)
                 content = {
                     "hypotheses": [
                         {
-                            "candidate": row["candidate"],
+                            "candidate": row.get(prefix + "candidate", row["candidate"]),
                             "explanation": "offline comparison",
                             "evidence_ids": [metrics["evidence_id"]],
                             "claims": [
                                 {
                                     "evidence_id": metrics["evidence_id"],
                                     "record_index": index,
-                                    "field": "observed_value",
-                                    "value": row["observed_value"],
+                                    "field": prefix + "observed_value",
+                                    "value": row[prefix + "observed_value"],
                                 }
                             ],
                         }
                         for index, row in enumerate(metrics["records"])
+                        for prefix in [
+                            "alternative_1_"
+                            if expanded and "alternative_1_candidate" in row
+                            else ""
+                        ]
                     ]
                 }
             else:
@@ -385,7 +391,7 @@ def broker(config):
         except Exception as exc:  # noqa: BLE001 - no telemetry or exception text across IPC
             failure = ledger.failure
             if isinstance(exc, EvidenceValidationError):
-                failure = "evidence_validation_failed"
+                failure = exc.reason
             elif isinstance(exc, IPCError) and not failure:
                 failure = "invalid_model_response"
             _write(
@@ -441,6 +447,7 @@ def agent(config):
         evidence_review=config.get("evidence_review") is True,
         review_indicator=config.get("review_indicator"),
         multi_review=config.get("multi_review") is True,
+        expanded_metrics=config.get("expanded_metrics") is True,
     )
     observed = sorted(
         {

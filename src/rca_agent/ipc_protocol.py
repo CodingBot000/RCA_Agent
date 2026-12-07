@@ -123,6 +123,10 @@ class IPCError(ValueError):
 class EvidenceValidationError(IPCError):
     """A structured hypothesis failed observation validation."""
 
+    def __init__(self, reason):
+        self.reason = reason
+        super().__init__("invalid model response: " + reason)
+
 
 def _pairs(items):
     value = {}
@@ -215,7 +219,7 @@ class ReplayCache:
 def validate_model_payload(payload: dict) -> None:
     """Only the fixed instruction and approved schemas cross the broker boundary."""
     from rca_agent.llm_reasoner import QUERY, Hypotheses, model_instruction
-    from rca_agent.multi_evidence import MAX_CANDIDATES, SIGNALS, is_bundle
+    from rca_agent.multi_evidence import MAX_CANDIDATES, SIGNALS, is_bundle, is_expanded
 
     expected = (
         QUERY.json_schema() if payload["phase"] == "investigate" else Hypotheses.model_json_schema()
@@ -225,6 +229,10 @@ def validate_model_payload(payload: dict) -> None:
         raise IPCError("unapproved model instruction or schema")
     if is_bundle(observations):
         context = payload["context"]
+        expanded = is_expanded(observations)
+        fields = {"start", "end", "limit", "multi_review"}
+        if expanded:
+            fields.add("expanded_metrics")
         if (
             payload["phase"] != "hypothesize"
             or tuple(obs["source"] for obs in observations) != SIGNALS
@@ -233,8 +241,9 @@ def validate_model_payload(payload: dict) -> None:
         for obs in observations:
             args = obs["arguments"]
             if (
-                set(args) != {"start", "end", "limit", "multi_review"}
+                set(args) != fields
                 or args["multi_review"] is not True
+                or (expanded and args["expanded_metrics"] is not True)
                 or type(args["start"]) is not int
                 or args["start"] != context["start"]
                 or type(args["end"]) is not int
@@ -334,7 +343,7 @@ def validate_response(
                 raise IPCError("duplicate observation")
             for hypothesis in result.hypotheses:
                 if hypothesis.candidate not in payload["context"]["candidates"]:
-                    raise EvidenceValidationError("candidate outside allowed context")
+                    raise EvidenceValidationError("evidence_candidate_mismatch")
                 for claim in hypothesis.claims:
                     observation = observations.get(claim.evidence_id)
                     if (
@@ -342,24 +351,24 @@ def validate_response(
                         or claim.evidence_id not in hypothesis.evidence_ids
                         or claim.record_index >= len(observation["records"])
                     ):
-                        raise EvidenceValidationError("claim outside observations")
+                        raise EvidenceValidationError("evidence_reference_invalid")
                     record = observation["records"][claim.record_index]
-                    if (
-                        claim.field not in record
-                        or type(record[claim.field]) is not type(claim.value)
-                        or record[claim.field] != claim.value
-                    ):
-                        raise EvidenceValidationError("claim does not match observation")
-            from rca_agent.multi_evidence import is_bundle, verify_hypotheses
+                    if claim.field not in record:
+                        raise EvidenceValidationError("evidence_reference_invalid")
+                    if type(record[claim.field]) is not type(claim.value):
+                        raise EvidenceValidationError("evidence_type_mismatch")
+                    if record[claim.field] != claim.value:
+                        raise EvidenceValidationError("evidence_value_mismatch")
+            from rca_agent.multi_evidence import EvidenceViolation, is_bundle, verify_hypotheses
 
             if is_bundle(payload["observations"]):
                 try:
                     verify_hypotheses(
                         [h.model_dump() for h in result.hypotheses], payload["observations"]
                     )
-                except ValueError:
-                    raise EvidenceValidationError("invalid candidate-local evidence") from None
+                except EvidenceViolation as exc:
+                    raise EvidenceValidationError(exc.reason) from None
     except EvidenceValidationError:
-        raise EvidenceValidationError("invalid model response: evidence validation") from None
+        raise
     except (ValueError, ValidationError, TypeError, KeyError):
         raise IPCError("invalid model response") from None

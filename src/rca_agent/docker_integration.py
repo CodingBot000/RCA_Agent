@@ -296,10 +296,10 @@ def blind_file_hashes(case):
     return hashes
 
 
-def validate_bundle(request, context, maximum, bundle):
+def validate_bundle(request, context, maximum, bundle, *, expanded=False):
     payload = request["payload"]
     observations = payload["observations"]
-    args = bundle_arguments(CaseContext(**context), maximum)
+    args = bundle_arguments(CaseContext(**context), maximum, expanded=expanded)
     if payload["phase"] != "hypothesize" or tuple(o["source"] for o in observations) != SIGNALS:
         raise IPCError("invalid multi-candidate request")
     for observation in observations:
@@ -383,11 +383,15 @@ def run_session(
         raise ValueError("evidence review requires three initial signals")
     review_indicator = None
     multi_review = False
+    expanded_metrics = False
     if evaluation_case is not None:
         if not evidence_review or case_id != evaluation_case["case_id"]:
             raise ValueError("invalid evaluation case binding")
         multi_review = evaluation_case.get("multi_review") is True
+        expanded_metrics = evaluation_case.get("expanded_metrics") is True
         review_indicator = evaluation_case.get("indicator")
+        if expanded_metrics and not multi_review:
+            raise ValueError("expanded metrics require multi-candidate review")
         if not multi_review and review_indicator is None:
             raise ValueError("missing evaluation indicator")
     if runtime is not None and (
@@ -455,7 +459,9 @@ def run_session(
                 else (5 if evidence_review else 1)
             )
             bundle = (
-                build_bundle(blind / case_id, CaseContext(**context), seed_rows)
+                build_bundle(
+                    blind / case_id, CaseContext(**context), seed_rows, expanded=expanded_metrics
+                )
                 if multi_review
                 else None
             )
@@ -473,6 +479,7 @@ def run_session(
                 "evidence_review": evidence_review,
                 "review_indicator": review_indicator,
                 "multi_review": multi_review,
+                "expanded_metrics": expanded_metrics,
             }
             if runtime is not None:
                 common.update(runtime.public_role_config())
@@ -813,7 +820,9 @@ print('wrong_uid_denied')
                     if seeded:
                         raise IPCError("only one model request is allowed in this trial")
                     if multi_review:
-                        validate_bundle(message, context, seed_rows, bundle)
+                        validate_bundle(
+                            message, context, seed_rows, bundle, expanded=expanded_metrics
+                        )
                     else:
                         validate_three_signals(
                             message,

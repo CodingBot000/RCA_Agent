@@ -16,7 +16,13 @@ from rca_agent.egress_policy import tls_context, validate_destination
 from rca_agent.integrated_worker import MAXIMUM, isolation
 from rca_agent.ipc_protocol import parse_frame, validate_model_payload, validate_request
 from rca_agent.ipc_worker import _read, _write
-from rca_agent.llm_reasoner import BUNDLE_INSTRUCTION, MODEL_INSTRUCTION, QUERY, Hypotheses
+from rca_agent.llm_reasoner import (
+    BUNDLE_INSTRUCTION,
+    EXPANDED_INSTRUCTION,
+    MODEL_INSTRUCTION,
+    QUERY,
+    Hypotheses,
+)
 from rca_agent.model_broker import (
     Budget,
     OfflineBroker,
@@ -54,7 +60,7 @@ def validate_http(operation, data):
         set(body) - allowed
         or not common <= set(body)
         or body["model"] not in ("gpt-6-luna", "gpt-6.1-terra")
-        or body["instructions"] not in (MODEL_INSTRUCTION, BUNDLE_INSTRUCTION)
+        or body["instructions"] not in (MODEL_INSTRUCTION, BUNDLE_INSTRUCTION, EXPANDED_INSTRUCTION)
         or body["tools"] != []
         or body.get("service_tier", "default") != "default"
     ):

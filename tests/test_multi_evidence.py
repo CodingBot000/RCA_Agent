@@ -114,3 +114,50 @@ def test_host_rejects_changed_records_and_cross_candidate_claims(tools):
     observations[0]["records"][0]["observed_value"] += 1
     with pytest.raises(IPCError, match="observations changed"):
         validate_bundle({"payload": payload}, asdict(ctx), 5, bundle)
+
+
+def test_expansion_preserves_services_and_binds_alternative_claim(tools):
+    ctx = build_fixture(tools)
+    narrow = build_bundle(tools.case, ctx, 5)
+    bundle = build_bundle(tools.case, ctx, 5, expanded=True)
+    assert [r["candidate"] for r in narrow["metrics"]] == [
+        r["candidate"] for r in bundle["metrics"]
+    ]
+    index, row = next((i, r) for i, r in enumerate(bundle["metrics"]) if r["service"] == "api")
+    assert row["alternative_1_candidate"] == "api_mem"
+    assert row["alternative_1_observed_value"] == 85.0
+    assert bundle["logs"][index]["alternative_1_timestamp"] == 104
+    args = bundle_arguments(ctx, 5, expanded=True)
+    observations = []
+    for source, records in bundle.items():
+        e = tools.record_bundle(source, args, records)
+        observations.append(
+            {
+                "source": source,
+                "case_id": ctx.case_id,
+                "arguments": args,
+                "records": records,
+                "truncated": True,
+                "evidence_id": e.evidence_id,
+                "call_id": e.call_id,
+            }
+        )
+    validate_bundle(
+        {"payload": {"phase": "hypothesize", "observations": observations}},
+        asdict(ctx),
+        5,
+        bundle,
+        expanded=True,
+    )
+    eid = observations[0]["evidence_id"]
+    claim = {
+        "evidence_id": eid,
+        "record_index": index,
+        "field": "alternative_1_observed_value",
+        "value": 85.0,
+    }
+    hypothesis = {"candidate": "api_mem", "evidence_ids": [eid], "claims": [claim]}
+    verify_hypotheses([hypothesis], observations)
+    claim["field"] = "observed_value"
+    with pytest.raises(ValueError, match="outside candidate"):
+        verify_hypotheses([hypothesis], observations)

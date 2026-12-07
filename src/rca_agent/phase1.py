@@ -81,7 +81,10 @@ def select_cases(rows: list[dict], key: bytes, excluded=()) -> list[dict]:
     pool = [r for r in rows if r.get("dataset") == "RE2-OB" and r["case"] not in legacy]
     groups = {f: [r for r in pool if r["fault"] == f] for f in FAULTS}
     order = sorted(FAULTS, key=lambda f: _keyed_order(key, "fault", f))
-    quotas = {f: 3 + (f in order[:2]) for f in FAULTS}
+    extra = [fault for fault in order if len(groups[fault]) >= 4][:2]
+    if len(extra) < 2:
+        raise ValueError("insufficient cases for balanced selection")
+    quotas = {f: 3 + (f in extra) for f in FAULTS}
     counts: Counter = Counter()
     selected = []
     for fault in order:

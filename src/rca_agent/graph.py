@@ -203,6 +203,7 @@ def run_agent(
     evidence_review: bool = False,
     review_indicator: str | None = None,
     multi_review: bool = False,
+    expanded_metrics: bool = False,
 ) -> dict[str, Any]:
     """No network/model calls; reasoning and tools are supplied by the caller."""
     if (
@@ -215,6 +216,8 @@ def run_agent(
         raise ValueError("evidence review requires three initial signals")
     if multi_review and (not three_signals or review_indicator is not None):
         raise ValueError("multi-candidate review requires its own three-signal selection")
+    if expanded_metrics and not multi_review:
+        raise ValueError("expanded metrics require multi-candidate review")
     budget_limits = getattr(reasoner, "execution_limits", None)
     if callable(budget_limits):
         allowed_calls, allowed_iterations = budget_limits()
@@ -307,6 +310,7 @@ def run_agent(
                             "contrast",
                             "anchor",
                             "multi_review",
+                            "expanded_metrics",
                         )
                     )
                     or content.get("truncated") != response.truncated
@@ -367,10 +371,14 @@ def run_agent(
             if limits.max_tool_calls < len(SIGNALS):
                 return {"failure": "tool_call_limit"}
             try:
-                bundle = build_bundle(tools.case, context, observation_limits.max_records)
+                bundle = build_bundle(
+                    tools.case, context, observation_limits.max_records, expanded=expanded_metrics
+                )
             except (ValueError, OSError, KeyError, TypeError):
                 return {"failure": "seed_evidence_unavailable"}
-            args = bundle_arguments(context, observation_limits.max_records)
+            args = bundle_arguments(
+                context, observation_limits.max_records, expanded=expanded_metrics
+            )
             state = s
             for kind in SIGNALS:
                 updates = execute_query(

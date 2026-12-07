@@ -1,6 +1,7 @@
 """Bounded comparison of candidate metrics using only one case's blind files."""
 
 import math
+import re
 from statistics import median
 
 import pyarrow.dataset as ds
@@ -8,6 +9,13 @@ import pyarrow.parquet as pq
 
 MAX_CANDIDATES = 3
 SIGNALS = ("metrics", "logs", "traces")
+METRICS_PER_SERVICE = 3
+
+
+class EvidenceViolation(ValueError):
+    def __init__(self, reason, message):
+        self.reason = reason
+        super().__init__(message)
 
 
 def _metric_signal(times, values, boundary):
@@ -38,7 +46,7 @@ def _metric_signal(times, values, boundary):
     return (score, {"anchor": time, "baseline_value": baseline, "observed_value": value})
 
 
-def _select_metrics(case, context, limit):
+def _select_metrics(case, context, limit, width):
     path = case / "metrics.parquet"
     if path.is_symlink():
         raise ValueError("unsafe metrics input")
@@ -59,10 +67,11 @@ def _select_metrics(case, context, limit):
     chosen = {}
     for _, name, evidence in sorted(scores):
         service = name.split("_", 1)[0]
-        if service not in chosen:
-            chosen[service] = {"candidate": name, "service": service, **evidence}
-        if len(chosen) == limit:
-            break
+        if service not in chosen and len(chosen) == limit:
+            continue
+        group = chosen.setdefault(service, [])
+        if len(group) < width:
+            group.append({"candidate": name, "service": service, **evidence})
     return list(chosen.values())
 
 
@@ -75,7 +84,9 @@ def _nearest_signal(case, context, metrics, source):
     if path.is_symlink():
         raise ValueError("unsafe aligned signal input")
     nearest = {}
-    targets = {row["service"]: row["anchor"] for row in metrics}
+    targets = {}
+    for row in metrics:
+        targets.setdefault(row["service"], []).append((row["candidate"], row["anchor"]))
     if path.is_file():
         dataset = ds.dataset(path, format="parquet")
         extra = ("message",) if logs else ("operationName", "duration", "statusCode")
@@ -89,19 +100,21 @@ def _nearest_signal(case, context, metrics, source):
         for batch in scanner.to_batches():
             for row in batch.to_pylist():
                 service = row.pop(field)
-                key = (abs(row[time] - targets[service] * scale), row[time])
-                if service not in nearest or key < nearest[service][0]:
-                    nearest[service] = key, row
+                for candidate, anchor in targets[service]:
+                    key = (abs(row[time] - anchor * scale), row[time])
+                    if candidate not in nearest or key < nearest[candidate][0]:
+                        nearest[candidate] = key, row
     results = []
     for metric in metrics:
         service = metric["service"]
+        candidate = metric["candidate"]
         row = {
-            "candidate": metric["candidate"],
+            "candidate": candidate,
             "service": service,
-            "available": service in nearest,
+            "available": candidate in nearest,
         }
-        if service in nearest:
-            _, values = nearest[service]
+        if candidate in nearest:
+            _, values = nearest[candidate]
             for key, value in values.items():
                 if isinstance(value, str):
                     row[key] = value[:240]
@@ -115,32 +128,70 @@ def _nearest_signal(case, context, metrics, source):
     return results
 
 
-def build_bundle(case, context, max_records):
+def _group_rows(groups, rows):
+    by_candidate = {row["candidate"]: row for row in rows}
+    records = []
+    for group in groups:
+        primary, *alternatives = [by_candidate[row["candidate"]] for row in group]
+        record = dict(primary)
+        for index, alternative in enumerate(alternatives, 1):
+            record.update(
+                {
+                    f"alternative_{index}_{key}": value
+                    for key, value in alternative.items()
+                    if key != "service"
+                }
+            )
+        records.append(record)
+    return records
+
+
+def build_bundle(case, context, max_records, *, expanded=False):
     limit = min(max_records, MAX_CANDIDATES)
-    metrics = _select_metrics(case, context, limit)
-    if not metrics:
+    groups = _select_metrics(case, context, limit, METRICS_PER_SERVICE if expanded else 1)
+    if not groups:
         raise ValueError("no candidate metric can be compared")
+    metrics = [row for group in groups for row in group]
     return {
-        "metrics": metrics,
+        "metrics": _group_rows(groups, metrics),
         **{
-            source: _nearest_signal(case, context, metrics, source) for source in ("logs", "traces")
+            source: _group_rows(groups, _nearest_signal(case, context, metrics, source))
+            for source in ("logs", "traces")
         },
     }
 
 
-def bundle_arguments(context, max_records):
-    return {"start": context.start, "end": context.end, "limit": max_records, "multi_review": True}
+def bundle_arguments(context, max_records, *, expanded=False):
+    args = {"start": context.start, "end": context.end, "limit": max_records, "multi_review": True}
+    if expanded:
+        args["expanded_metrics"] = True
+    return args
 
 
 def is_bundle(observations):
     return any(obs["arguments"].get("multi_review") is True for obs in observations)
 
 
+def is_expanded(observations):
+    return any(obs.get("arguments", {}).get("expanded_metrics") is True for obs in observations)
+
+
+def claim_field(record, field):
+    """Resolve the candidate bound to a primitive field in its service row."""
+    match = re.match(r"^(alternative_[12]_)", field)
+    prefix = match[1] if match else ""
+    return record.get(prefix + "candidate"), record.get(prefix + "available"), field[len(prefix) :]
+
+
 def verify_hypotheses(hypotheses, observations):
     by_id = {item["evidence_id"]: item for item in observations}
     candidates = [item["candidate"] for item in hypotheses]
     if len(candidates) > MAX_CANDIDATES or len(candidates) != len(set(candidates)):
-        raise ValueError("invalid candidate count")
+        raise EvidenceViolation("evidence_rank_invalid", "invalid candidate count")
+    if is_expanded(observations) and len({c.split("_", 1)[0] for c in candidates}) != len(
+        candidates
+    ):
+        raise EvidenceViolation("evidence_rank_invalid", "duplicate service rank")
     for hypothesis in hypotheses:
         metric_claim = False
         claimed = set()
@@ -148,15 +199,16 @@ def verify_hypotheses(hypotheses, observations):
             eid = claim["evidence_id"]
             observation = by_id.get(eid)
             if observation is None or not 0 <= claim["record_index"] < len(observation["records"]):
-                raise ValueError("claim outside selected observations")
+                raise EvidenceViolation("evidence_reference_invalid", "claim outside observations")
             record = observation["records"][claim["record_index"]]
-            if record["candidate"] != hypothesis["candidate"] or record.get("available") is False:
-                raise ValueError("claim outside candidate evidence")
+            candidate, available, field = claim_field(record, claim["field"])
+            if candidate != hypothesis["candidate"] or available is False:
+                raise EvidenceViolation("evidence_candidate_mismatch", "claim outside candidate")
             claimed.add(eid)
-            if observation["source"] == "metrics" and claim["field"] in {
+            if observation["source"] == "metrics" and field in {
                 "observed_value",
                 "baseline_value",
             }:
                 metric_claim = True
         if not metric_claim or claimed != set(hypothesis["evidence_ids"]):
-            raise ValueError("candidate requires its own metric evidence")
+            raise EvidenceViolation("evidence_claim_missing", "candidate needs a metric claim")

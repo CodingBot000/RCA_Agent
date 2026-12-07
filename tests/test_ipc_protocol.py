@@ -147,8 +147,21 @@ def test_status_schema_rejects_integer_as_boolean():
         validate_status(value, ready=True)
 
 
-def test_relay_rejects_unobserved_claim_in_valid_json():
-    from rca_agent.ipc_protocol import validate_model_payload, validate_response
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"value": 999.0}, "evidence_value_mismatch"),
+        ({"value": 1}, "evidence_type_mismatch"),
+        ({"record_index": 1}, "evidence_reference_invalid"),
+        ({"field": "missing"}, "evidence_reference_invalid"),
+    ],
+)
+def test_relay_rejects_unobserved_claim_in_valid_json(change, reason):
+    from rca_agent.ipc_protocol import (
+        EvidenceValidationError,
+        validate_model_payload,
+        validate_response,
+    )
     from rca_agent.llm_reasoner import MODEL_INSTRUCTION, Hypotheses
 
     value = request()
@@ -186,7 +199,13 @@ def test_relay_rejects_unobserved_claim_in_valid_json():
                 "explanation": "x",
                 "evidence_ids": ["e" * 64],
                 "claims": [
-                    {"evidence_id": "e" * 64, "record_index": 0, "field": "api_cpu", "value": 999.0}
+                    {
+                        "evidence_id": "e" * 64,
+                        "record_index": 0,
+                        "field": "api_cpu",
+                        "value": 1.0,
+                        **change,
+                    }
                 ],
             }
         ]
@@ -199,7 +218,7 @@ def test_relay_rejects_unobserved_claim_in_valid_json():
         "metadata": meta,
         "case_metadata": meta,
     }
-    with pytest.raises(IPCError, match="invalid model response"):
+    with pytest.raises(EvidenceValidationError, match=reason):
         validate_response(value, response)
 
 

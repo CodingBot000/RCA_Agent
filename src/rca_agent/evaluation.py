@@ -22,7 +22,7 @@ from rca_agent.graph import (
     initial_signal_queries,
     metric_peak_time,
 )
-from rca_agent.holdout import NEW_HOLDOUT
+from rca_agent.holdout import NEW_HOLDOUT, PAIRED_HOLDOUT
 from rca_agent.live_deployment import LiveDeployment
 from rca_agent.local_pilot import (
     ROOT,
@@ -116,6 +116,7 @@ def blind_source(root, scope):
         / {
             "baseline": BLIND,
             "holdout": NEW_HOLDOUT / "blind",
+            "paired": PAIRED_HOLDOUT / "blind",
             "development": DEV,
             "development-recheck": DEV,
         }[scope]

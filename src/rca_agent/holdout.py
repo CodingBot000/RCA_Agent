@@ -17,10 +17,11 @@ from rca_agent.phase1 import (
 from rca_agent.rcaeval_compat import build_export
 
 NEW_HOLDOUT = Path("phase1-data/re2-ob-heldout-v3")
+PAIRED_HOLDOUT = Path("phase1-data/re2-ob-heldout-v4")
 
 
-def prepare_holdout(root):
-    destination = root / NEW_HOLDOUT
+def prepare_holdout(root, *, paired=False):
+    destination = root / (PAIRED_HOLDOUT if paired else NEW_HOLDOUT)
     if destination.exists() or destination.is_symlink():
         raise ValueError("holdout already exists")
     phase1 = root / "phase1-data"
@@ -40,6 +41,12 @@ def prepare_holdout(root):
         raise ValueError("prior development provenance unavailable")
     development = {private_json(path)["source_case"] for path in paths}
     excluded = previous | legacy | development
+    if paired:
+        excluded.update(
+            source_identities(
+                private_json(root / NEW_HOLDOUT / "evaluator/selection.json")
+            ).values()
+        )
     if not all(CASE_PATTERN.fullmatch(case) for case in excluded):
         raise ValueError("invalid previous source")
     tools = root / "pilot-private-results/evaluation-tools"
@@ -75,8 +82,13 @@ def prepare_holdout(root):
 
 
 if __name__ == "__main__":
+    import argparse
+
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--paired", action="store_true")
+    args = parser.parse_args()
     try:
-        print(json.dumps(prepare_holdout(ROOT), sort_keys=True))
+        print(json.dumps(prepare_holdout(ROOT, paired=args.paired), sort_keys=True))
     except Exception as exc:  # noqa: BLE001 - selected sources remain evaluator-only
         print(json.dumps({"status": "HOLDOUT_BLOCKED", "error_class": type(exc).__name__}))
         raise SystemExit(2) from None

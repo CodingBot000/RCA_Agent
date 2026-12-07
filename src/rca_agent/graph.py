@@ -204,6 +204,7 @@ def run_agent(
     review_indicator: str | None = None,
     multi_review: bool = False,
     expanded_metrics: bool = False,
+    reference_claims: bool = False,
 ) -> dict[str, Any]:
     """No network/model calls; reasoning and tools are supplied by the caller."""
     if (
@@ -218,6 +219,8 @@ def run_agent(
         raise ValueError("multi-candidate review requires its own three-signal selection")
     if expanded_metrics and not multi_review:
         raise ValueError("expanded metrics require multi-candidate review")
+    if reference_claims and not expanded_metrics:
+        raise ValueError("claim references require expanded metrics")
     budget_limits = getattr(reasoner, "execution_limits", None)
     if callable(budget_limits):
         allowed_calls, allowed_iterations = budget_limits()
@@ -311,6 +314,7 @@ def run_agent(
                             "anchor",
                             "multi_review",
                             "expanded_metrics",
+                            "reference_claims",
                         )
                     )
                     or content.get("truncated") != response.truncated
@@ -377,7 +381,10 @@ def run_agent(
             except (ValueError, OSError, KeyError, TypeError):
                 return {"failure": "seed_evidence_unavailable"}
             args = bundle_arguments(
-                context, observation_limits.max_records, expanded=expanded_metrics
+                context,
+                observation_limits.max_records,
+                expanded=expanded_metrics,
+                references=reference_claims,
             )
             state = s
             for kind in SIGNALS:

@@ -21,7 +21,8 @@ from rca_agent.llm_reasoner import (
     EXPANDED_INSTRUCTION,
     MODEL_INSTRUCTION,
     QUERY,
-    Hypotheses,
+    REFERENCE_INSTRUCTION,
+    hypothesis_type,
 )
 from rca_agent.model_broker import (
     Budget,
@@ -60,7 +61,13 @@ def validate_http(operation, data):
         set(body) - allowed
         or not common <= set(body)
         or body["model"] not in ("gpt-6-luna", "gpt-6.1-terra")
-        or body["instructions"] not in (MODEL_INSTRUCTION, BUNDLE_INSTRUCTION, EXPANDED_INSTRUCTION)
+        or body["instructions"]
+        not in (
+            MODEL_INSTRUCTION,
+            BUNDLE_INSTRUCTION,
+            EXPANDED_INSTRUCTION,
+            REFERENCE_INSTRUCTION,
+        )
         or body["tools"] != []
         or body.get("service_tier", "default") != "default"
     ):
@@ -73,7 +80,11 @@ def validate_http(operation, data):
     ):
         raise ValueError("unsafe output/storage settings")
     payload = parse_frame(body["input"].encode(), MAX_RESPONSE)
-    output_type = QueryOutput if payload["phase"] == "investigate" else Hypotheses
+    output_type = (
+        QueryOutput
+        if payload["phase"] == "investigate"
+        else hypothesis_type(payload["observations"])
+    )
     if body["text"] != {"format": type_to_text_format_param(output_type)}:
         raise ValueError("unapproved output schema")
     payload = {
@@ -81,7 +92,7 @@ def validate_http(operation, data):
         "instruction": body["instructions"],
         "schema": QUERY.json_schema()
         if payload["phase"] == "investigate"
-        else Hypotheses.model_json_schema(),
+        else output_type.model_json_schema(),
     }
     validate_request({"version": 1, "type": "request", "request_id": "0" * 32, "payload": payload})
     validate_model_payload(payload)

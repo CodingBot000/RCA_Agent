@@ -161,10 +161,12 @@ def build_bundle(case, context, max_records, *, expanded=False):
     }
 
 
-def bundle_arguments(context, max_records, *, expanded=False):
+def bundle_arguments(context, max_records, *, expanded=False, references=False):
     args = {"start": context.start, "end": context.end, "limit": max_records, "multi_review": True}
     if expanded:
         args["expanded_metrics"] = True
+    if references:
+        args["reference_claims"] = True
     return args
 
 
@@ -174,6 +176,10 @@ def is_bundle(observations):
 
 def is_expanded(observations):
     return any(obs.get("arguments", {}).get("expanded_metrics") is True for obs in observations)
+
+
+def uses_claim_references(observations):
+    return any(obs.get("arguments", {}).get("reference_claims") is True for obs in observations)
 
 
 def claim_field(record, field):
@@ -212,3 +218,42 @@ def verify_hypotheses(hypotheses, observations):
                 metric_claim = True
         if not metric_claim or claimed != set(hypothesis["evidence_ids"]):
             raise EvidenceViolation("evidence_claim_missing", "candidate needs a metric claim")
+
+
+def hydrate_references(hypotheses, observations, context):
+    """Build exact internal claims from the observations carried by this request."""
+    by_id = {item["evidence_id"]: item for item in observations}
+    if len(by_id) != len(observations) or any(
+        item["case_id"] != context["case_id"] for item in observations
+    ):
+        raise EvidenceViolation("evidence_reference_invalid", "invalid request evidence")
+    hydrated = []
+    for hypothesis in hypotheses:
+        if hypothesis["candidate"] not in context["candidates"]:
+            raise EvidenceViolation("evidence_candidate_mismatch", "candidate outside case")
+        claims = []
+        for ref in hypothesis["claims"]:
+            eid, index, field = ref["evidence_id"], ref["record_index"], ref["field"]
+            item = by_id.get(eid)
+            if item is None or not 0 <= index < len(item["records"]):
+                raise EvidenceViolation("evidence_reference_invalid", "invalid record reference")
+            row = item["records"][index]
+            if field not in row:
+                raise EvidenceViolation("evidence_reference_invalid", "invalid field reference")
+            value = row[field]
+            if type(value) not in (str, int, float, bool, type(None)) or (
+                type(value) is float and not math.isfinite(value)
+            ):
+                raise EvidenceViolation("evidence_reference_invalid", "invalid observation value")
+            claims.append(
+                {"evidence_id": eid, "record_index": index, "field": field, "value": value}
+            )
+        hydrated.append(
+            {
+                **hypothesis,
+                "claims": claims,
+                "evidence_ids": list(dict.fromkeys(claim["evidence_id"] for claim in claims)),
+            }
+        )
+    verify_hypotheses(hydrated, observations)
+    return hydrated

@@ -101,3 +101,78 @@ def test_batch_stops_and_cannot_be_run_twice(tmp_path, monkeypatch):
     with pytest.raises(FileExistsError):
         ev.run_live(tmp_path, tmp_path, batch)
     assert calls == [1]
+
+
+def test_broker_rejection_with_confirmed_journal_can_be_reconciled(tmp_path, monkeypatch):
+    profile, _ = ev.runtime_profile(ev.ROOT)
+    case_dir, claim = ev.case_claim(tmp_path, 1, {"case_id": "case"}, profile)
+    ev.private_create(
+        case_dir / "failure.json",
+        {
+            "type": "broker_failure",
+            "failure": {"channel_failure": "worker_result", "ledger_failure": "usage_unavailable"},
+        },
+    )
+    rows = [
+        {
+            "state": "COMPLETED",
+            "model": profile.model,
+            "response_id": "resp_test",
+            "input_count": 2000,
+            "max_output": 1000,
+            "usage": json.dumps(
+                {
+                    "input_tokens": 2000,
+                    "output_tokens": 1000,
+                    "cost_usd": "0.00175000",
+                }
+            ),
+        }
+    ]
+    monkeypatch.setattr(ev, "journal_rows", lambda *_: rows)
+    result = ev.settle_case(
+        tmp_path,
+        case_dir,
+        claim,
+        profile,
+        {"active": "local"},
+        {"status": "ANALYSIS_FAILED", "usage_status": "UNAVAILABLE"},
+    )
+    assert result["failure"] == "worker_result_rejected"
+    assert result["confirmed_output_tokens"] == 1000
+    rows[0]["state"] = "MANUAL_REVIEW"
+    with pytest.raises(ValueError, match="usage unresolved"):
+        ev.settle_case(
+            tmp_path, case_dir, claim, profile, {"active": "local"}, {"status": "ANALYSIS_FAILED"}
+        )
+
+
+def test_continuation_calls_only_unattempted_cases(tmp_path, monkeypatch):
+    profile, settings = ev.runtime_profile(ev.ROOT)
+    case = [{"case_id": str(i)} for i in range(2)]
+    plan = {"cases": case, "docker": {"active": "mock"}}
+    initial = [
+        {
+            "case_id": "0",
+            "status": "ANALYSIS_FAILED",
+            "failure": "worker_result_rejected",
+            "confirmed_input_tokens": 10,
+            "confirmed_output_tokens": 20,
+            "confirmed_token_cost_upper_usd": "0.00002",
+        }
+    ]
+    segment = tmp_path / "continuation"
+    segment.mkdir()
+    ev.private_create(segment / "plan.json", plan)
+    calls = []
+    monkeypatch.setattr(ev, "check_environment", lambda *_: None)
+    monkeypatch.setattr(ev, "settle_case", lambda *_: {**initial[0], "case_id": "1"})
+    monkeypatch.setattr(
+        ev, "execute_case", lambda _root, _folder, case, *_: calls.append(case["case_id"])
+    )
+    monkeypatch.setattr(ev, "COUNT", 2)
+    result = ev.run_remaining(
+        tmp_path, tmp_path, segment, plan, profile, settings, initial, ["old"]
+    )
+    assert calls == ["1"] and result["status"] == "COMPLETE"
+    assert not (tmp_path / "case-01").exists()

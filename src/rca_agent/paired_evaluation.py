@@ -6,6 +6,7 @@ import resource
 import tempfile
 import time
 from dataclasses import dataclass, replace
+from decimal import Decimal
 from pathlib import Path
 
 from rca_agent import evaluation as ev
@@ -15,6 +16,7 @@ from rca_agent.graph import CaseContext
 from rca_agent.holdout import PAIRED_HOLDOUT, REFERENCE_COUNT, REFERENCE_HOLDOUT
 from rca_agent.multi_evidence import build_bundle
 from rca_agent.phase1 import REVISION, validate_blind
+from rca_agent.pilot_recovery import verify_empty_journal
 from rca_agent.telemetry import EvidenceRegistry, TelemetryTools
 
 ARMS = ("current", "expanded")
@@ -270,8 +272,125 @@ def paired_hits(current, expanded, *, arms=ARMS):
     return comparison
 
 
+def recover_unsent_last(root, directory, comparison):
+    """Complete one last missing arm on its original, verified empty journal."""
+    recovery = directory / "recovery"
+    if (
+        recovery.exists()
+        or (directory / "aggregate-score.json").exists()
+        or comparison != REFERENCE_COMPARISON
+    ):
+        raise ValueError("paired recovery already claimed or unsupported")
+    plan_path = directory / "plan.json"
+    original = ev.private_read(plan_path)
+    binding = ev.digest(plan_path)
+    prior = ev.private_read(directory / "finished.json")
+    stop = ev.private_read(directory / "stop.json")
+    arm = stop["arm"]
+    if (
+        prior["status"] != "STOPPED"
+        or prior["plan_digest"] != binding
+        or stop["ordinal"] != comparison.count
+        or stop["error_class"] != "TimeoutExpired"
+        or arm not in comparison.arms
+        or any((directory / name / "score.json").exists() for name in comparison.arms)
+    ):
+        raise ValueError("unexpected stopped comparison")
+    description = describe(root, comparison)
+    if any(original[k] != value for k, value in description.items() if k != "source"):
+        raise ValueError("recovery input policy changed")
+    preflight(root, directory, description, comparison)
+    active = {
+        **original,
+        "source": description["source"],
+        "commit": ev.git_binding(root),
+        "images": ev.image_binding(),
+    }
+    ev.check_environment(root, active)
+    order = [case["case_id"] for case in original["cases"]]
+    retained = list(original["retained_journals"])
+    by_arm = {}
+    for name in comparison.arms:
+        finish = ev.private_read(directory / name / "finished.json")
+        expected = order[:-1] if name == arm else order
+        if (
+            finish["status"] != "STOPPED"
+            or finish["plan_digest"] != binding
+            or [row["case_id"] for row in finish["outcomes"]] != expected
+        ):
+            raise ValueError("previous paired results changed")
+        by_arm[name] = finish["outcomes"]
+        for i, outcome in enumerate(finish["outcomes"], 1):
+            case_dir = directory / name / f"case-{i:02d}"
+            prior_claim = ev.private_read(case_dir / "attempt.json")
+            rows = ev.journal_rows(
+                prior_claim["volume"], original["docker"]["active"], prior_claim["id"]
+            )
+            usage = ev.usage_summary(rows)
+            if (
+                outcome != ev.private_read(case_dir / "outcome.json")
+                or outcome["case_id"] != prior_claim["case_id"]
+                or any(outcome[key] != value for key, value in usage.items())
+                or ev.digest(directory / name / outcome["artifact"]) != outcome["artifact_digest"]
+            ):
+                raise ValueError("previous arm evidence changed")
+            retained.append(prior_claim["volume"])
+    case_dir = directory / arm / f"case-{comparison.count:02d}"
+    claim = ev.private_read(case_dir / "attempt.json")
+    if (
+        claim["case_id"] != order[-1]
+        or Decimal(claim["reserved_total_usd"]) != ARM_COST * comparison.count
+        or len(retained) != len(set(retained))
+        or {p.name for p in case_dir.iterdir()} != {"attempt.json"}
+    ):
+        raise ValueError("last request reservation or evidence changed")
+    verify_empty_journal(claim["volume"], original["docker"], claim["id"], retained)
+    profile, settings = profile_for(root, comparison)
+    recovery.mkdir(mode=0o700)
+    ev.private_create(
+        recovery / "attempt.json",
+        {
+            "previous_plan_digest": binding,
+            "previous_finish_digest": ev.digest(directory / "finished.json"),
+            "retained_case_claim_digest": ev.digest(case_dir / "attempt.json"),
+            "commit": active["commit"],
+            "source": active["source"],
+            "arm": arm,
+        },
+    )
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    config = case_variant(original["cases"][-1], arm, comparison)
+    result = ev.execute_case(
+        root,
+        case_dir,
+        config,
+        claim,
+        profile,
+        settings,
+        original["docker"],
+        retained,
+        comparison.scope,
+        reuse_empty_journal=True,
+    )
+    outcome = ev.settle_case(directory / arm, case_dir, claim, profile, original["docker"], result)
+    by_arm[arm].append(outcome)
+    for name, rows in by_arm.items():
+        ev.private_create(
+            recovery / f"{name}-finished.json",
+            {
+                "status": "COMPLETE",
+                "outcomes": rows,
+                "plan_digest": binding,
+            },
+        )
+    final = {"status": "COMPLETE", "plan_digest": binding, "finished_at": time.time()}
+    ev.private_create(recovery / "finished.json", final)
+    return final
+
+
 def score(root, directory, comparison=METRIC_COMPARISON):
-    finish = ev.private_read(directory / "finished.json")
+    recovery = directory / "recovery"
+    finish = ev.private_read((recovery if recovery.exists() else directory) / "finished.json")
     if finish["status"] != "COMPLETE" or finish["plan_digest"] != ev.digest(
         directory / "plan.json"
     ):
@@ -282,7 +401,13 @@ def score(root, directory, comparison=METRIC_COMPARISON):
         or len(plan["cases"]) != comparison.count
     ):
         raise ValueError("paired score scope differs")
-    outcomes = {arm: ev.private_read(directory / arm / "finished.json") for arm in comparison.arms}
+    finish_paths = {
+        arm: recovery / f"{arm}-finished.json"
+        if recovery.exists()
+        else directory / arm / "finished.json"
+        for arm in comparison.arms
+    }
+    outcomes = {arm: ev.private_read(finish_paths[arm]) for arm in comparison.arms}
     order = [case["case_id"] for case in plan["cases"]]
     if any(
         f["status"] != "COMPLETE"
@@ -302,6 +427,7 @@ def score(root, directory, comparison=METRIC_COMPARISON):
                 outcomes[arm],
                 plan,
                 holdout=root / comparison.holdout,
+                finish_path=finish_paths[arm],
             )
         scored = ev.private_read(arm_dir / "score.json")
         summary[arm] = {
@@ -321,7 +447,7 @@ def score(root, directory, comparison=METRIC_COMPARISON):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
-    for mode in ("mock", "prepare-live", "run-live", "score"):
+    for mode in ("mock", "prepare-live", "run-live", "recover-unsent", "score"):
         modes.add_argument("--" + mode, action="store_true")
     parser.add_argument("--comparison", choices=("metrics", "references"), default="metrics")
     args = parser.parse_args()
@@ -341,6 +467,8 @@ def main():
                 result = run_live(
                     root, directory, ev.private_read(directory / "plan.json"), comparison
                 )
+            elif args.recover_unsent:
+                result = recover_unsent_last(root, directory, comparison)
             else:
                 result = score(root, directory, comparison)
         print(json.dumps(result, sort_keys=True))

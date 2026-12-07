@@ -383,7 +383,17 @@ def case_claim(directory, ordinal, case, profile):
 
 
 def execute_case(
-    root, case_dir, case, claim, profile, settings, snapshot, retained, scope="baseline"
+    root,
+    case_dir,
+    case,
+    claim,
+    profile,
+    settings,
+    snapshot,
+    retained,
+    scope="baseline",
+    *,
+    reuse_empty_journal=False,
 ):
     read_fd, write_fd = os.pipe()
     raw = None
@@ -403,6 +413,7 @@ def execute_case(
             dns_timeout=settings["dns_timeout"],
             family_policy=settings["family_policy"],
             recovery=(snapshot, claim["id"], retained),
+            reuse_empty_journal=reuse_empty_journal,
         ) as deployment:
             result = run_session(
                 blind_source=blind_source(root, scope),

@@ -259,3 +259,43 @@ def check_journal(volume, expected_docker, recovery_id, retained_volume=None):
         or info.get("Labels") != {"rca.pilot.journal": "v1", "rca.pilot.recovery": recovery_id}
     ):
         raise Blocked("RECOVERY_DOCKER_CHANGED")
+
+
+def verify_empty_journal(volume, expected_docker, recovery_id, retained):
+    """A stopped deployment can recover only the original, never-opened journal."""
+    if docker_snapshot([*retained, volume]) != expected_docker:
+        raise Blocked("RECOVERY_DOCKER_CHANGED")
+    check_journal(volume, expected_docker, recovery_id, retained)
+    prefix = ("--context", expected_docker["active"])
+    if docker(*prefix, "ps", "-a", "--filter", f"volume={volume}", "-q"):
+        raise Blocked("RECOVERY_JOURNAL_IN_USE")
+    code = (
+        "from pathlib import Path; p=Path('/journal'); "
+        "assert p.stat().st_uid == 10005 and p.stat().st_mode & 0o777 == 0o700; "
+        "assert not list(p.iterdir()); print('journal_never_opened')"
+    )
+    result = docker(
+        *prefix,
+        "run",
+        "--rm",
+        "--pull=never",
+        "--network",
+        "none",
+        "--read-only",
+        "--user",
+        "10005:10002",
+        "--cap-drop",
+        "ALL",
+        "--security-opt",
+        "no-new-privileges",
+        "--log-driver",
+        "none",
+        "--mount",
+        f"type=volume,src={volume},dst=/journal,readonly",
+        "rca-egress:mock",
+        "python",
+        "-c",
+        code,
+    )
+    if result != "journal_never_opened":
+        raise Blocked("RECOVERY_JOURNAL_NOT_EMPTY")

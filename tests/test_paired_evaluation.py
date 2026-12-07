@@ -3,6 +3,8 @@ from decimal import Decimal
 import pytest
 
 from rca_agent import paired_evaluation as paired
+from rca_agent import pilot_recovery as recovery
+from rca_agent.pilot_errors import Blocked
 
 
 def test_order_and_reserved_budget_are_paired():
@@ -57,3 +59,34 @@ def test_paired_labels_are_unavailable_until_both_runs_finish(tmp_path, monkeypa
     monkeypatch.setattr(paired, "score_batch", lambda *_args, **_kw: pytest.fail("opened labels"))
     with pytest.raises(ValueError, match="both variants"):
         paired.score(tmp_path, tmp_path)
+
+
+def test_original_journal_recovery_requires_empty_unused_volume(monkeypatch):
+    snapshot = {"active": "local"}
+    calls = []
+    monkeypatch.setattr(
+        recovery, "docker_snapshot", lambda names: snapshot if names == ["old", "volume"] else {}
+    )
+    monkeypatch.setattr(recovery, "check_journal", lambda *args: None)
+
+    def docker(*args):
+        calls.append(args)
+        return "" if "ps" in args else "journal_never_opened"
+
+    monkeypatch.setattr(recovery, "docker", docker)
+    recovery.verify_empty_journal("volume", snapshot, "claim", ["old"])
+    assert "--read-only" in calls[1]
+    assert "type=volume,src=volume,dst=/journal,readonly" in calls[1]
+    assert "none" in calls[1]
+    monkeypatch.setattr(recovery, "docker", lambda *_args: "in use")
+    with pytest.raises(Blocked, match="RECOVERY_JOURNAL_IN_USE"):
+        recovery.verify_empty_journal("volume", snapshot, "claim", ["old"])
+    monkeypatch.setattr(recovery, "docker", lambda *args: "" if "ps" in args else "not empty")
+    with pytest.raises(Blocked, match="RECOVERY_JOURNAL_NOT_EMPTY"):
+        recovery.verify_empty_journal("volume", snapshot, "claim", ["old"])
+
+
+def test_paired_recovery_remains_one_shot(tmp_path):
+    (tmp_path / "recovery").mkdir()
+    with pytest.raises(ValueError, match="already claimed"):
+        paired.recover_unsent_last(tmp_path, tmp_path, paired.REFERENCE_COMPARISON)

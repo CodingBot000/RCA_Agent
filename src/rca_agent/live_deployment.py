@@ -70,6 +70,7 @@ class LiveDeployment:
         dns_timeout,
         family_policy,
         recovery=None,
+        reuse_empty_journal=False,
     ):
         profile.permit.require()
         if (
@@ -95,6 +96,9 @@ class LiveDeployment:
         )
         self.family_policy = family_policy
         self.recovery = recovery
+        if reuse_empty_journal and recovery is None:
+            raise ValueError("empty journal reuse requires a bound recovery")
+        self.reuse_empty_journal = reuse_empty_journal
         self.prefix = "rca-live-" + uuid.uuid4().hex
         self.volume = self.prefix + "-channel"
         self.lease_volume = self.prefix + "-lease"
@@ -195,9 +199,12 @@ fd=os.open('/lease',os.O_RDONLY);os.fsync(fd);os.close(fd)
                 volume,
             )
         if self.recovery is not None:
-            from rca_agent.pilot_recovery import create_journal
+            from rca_agent.pilot_recovery import create_journal, verify_empty_journal
 
-            create_journal(self.journal_volume, *self.recovery)
+            if self.reuse_empty_journal:
+                verify_empty_journal(self.journal_volume, *self.recovery)
+            else:
+                create_journal(self.journal_volume, *self.recovery)
         else:
             known = subprocess.run(
                 ["docker", "volume", "inspect", self.journal_volume],

@@ -160,7 +160,9 @@ class MockAPI:
                 if uses_claim_references(observations):
                     for hypothesis in content["hypotheses"]:
                         hypothesis.pop("evidence_ids")
-                        hypothesis["claims"][0].pop("value")
+                        claim = hypothesis["claims"][0]
+                        claim.pop("value")
+                        claim["evidence_id"] = "metrics"
             else:
                 candidate = data["context"]["candidates"][0]
                 claims = []

@@ -12,6 +12,8 @@ SAFE_REASONS = frozenset(
         "output_token_limit",
         "evidence_validation_failed",
         "evidence_reference_invalid",
+        "evidence_row_invalid",
+        "evidence_field_invalid",
         "evidence_type_mismatch",
         "evidence_value_mismatch",
         "evidence_candidate_mismatch",

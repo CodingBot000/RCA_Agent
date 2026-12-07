@@ -227,26 +227,36 @@ def hydrate_references(hypotheses, observations, context):
         item["case_id"] != context["case_id"] for item in observations
     ):
         raise EvidenceViolation("evidence_reference_invalid", "invalid request evidence")
+    by_source = {item["source"]: item for item in observations}
+    if len(by_source) != len(observations):
+        raise EvidenceViolation("evidence_reference_invalid", "invalid request sources")
     hydrated = []
     for hypothesis in hypotheses:
         if hypothesis["candidate"] not in context["candidates"]:
             raise EvidenceViolation("evidence_candidate_mismatch", "candidate outside case")
         claims = []
         for ref in hypothesis["claims"]:
-            eid, index, field = ref["evidence_id"], ref["record_index"], ref["field"]
-            item = by_id.get(eid)
-            if item is None or not 0 <= index < len(item["records"]):
-                raise EvidenceViolation("evidence_reference_invalid", "invalid record reference")
+            source, index, field = ref["evidence_id"], ref["record_index"], ref["field"]
+            item = by_source.get(source)
+            if item is None:
+                raise EvidenceViolation("evidence_reference_invalid", "invalid evidence alias")
+            if not 0 <= index < len(item["records"]):
+                raise EvidenceViolation("evidence_row_invalid", "invalid record reference")
             row = item["records"][index]
             if field not in row:
-                raise EvidenceViolation("evidence_reference_invalid", "invalid field reference")
+                raise EvidenceViolation("evidence_field_invalid", "invalid field reference")
             value = row[field]
-            if type(value) not in (str, int, float, bool, type(None)) or (
+            if type(value) not in (int, float) or (
                 type(value) is float and not math.isfinite(value)
             ):
-                raise EvidenceViolation("evidence_reference_invalid", "invalid observation value")
+                raise EvidenceViolation("evidence_field_invalid", "invalid metric value")
             claims.append(
-                {"evidence_id": eid, "record_index": index, "field": field, "value": value}
+                {
+                    "evidence_id": item["evidence_id"],
+                    "record_index": index,
+                    "field": field,
+                    "value": value,
+                }
             )
         hydrated.append(
             {

@@ -176,3 +176,22 @@ def test_continuation_calls_only_unattempted_cases(tmp_path, monkeypatch):
     )
     assert calls == ["1"] and result["status"] == "COMPLETE"
     assert not (tmp_path / "case-01").exists()
+
+
+def test_recheck_uses_remaining_development_budget(tmp_path, monkeypatch):
+    config = tmp_path / ev.PILOT_CONFIG
+    config.parent.mkdir()
+    config.write_bytes((ev.ROOT / ev.PILOT_CONFIG).read_bytes())
+    (tmp_path / ev.MULTI_CONFIG).write_text('{"output_tokens_per_call": 2000}')
+    monkeypatch.setattr(ev, "verify_failed_development", lambda _: ev.Decimal("0.001641"))
+    prior, _ = ev.runtime_profile(tmp_path)
+    recheck, _ = ev.runtime_profile(tmp_path, "development-recheck")
+    holdout, _ = ev.runtime_profile(tmp_path, "holdout")
+    assert prior.case_budget.output_tokens_per_call == 1000
+    assert (
+        recheck.case_budget.output_tokens_per_call
+        == holdout.case_budget.output_tokens_per_call
+        == 2000
+    )
+    assert recheck.case_budget.max_cost_usd == ev.Decimal("0.048359")
+    assert holdout.case_budget.max_cost_usd == ev.Decimal("0.05")

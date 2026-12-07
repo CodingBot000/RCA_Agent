@@ -9,6 +9,7 @@ from pathlib import Path
 
 from rca_agent.contracts import RCAInput, RCAResult, read_jsonl
 from rca_agent.local_pilot import digest, private_create, private_read
+from rca_agent.phase1 import load_task
 from rca_agent.rcaeval_compat import (
     OFFICIAL_COMMIT,
     _official_check,
@@ -96,7 +97,22 @@ def verify_scorer(tools):
             raise ValueError("official scorer verification failed")
 
 
-def checked_ranks(artifact, case_id, official_task):
+def _official_rank(candidate, task):
+    if candidate in task.candidates:
+        return candidate
+    if candidate.endswith("_latency-90"):
+        normalized = candidate.removesuffix("-90")
+        if normalized in task.candidates:
+            return normalized
+    if candidate.endswith("_latency-50"):
+        # The official export drops p50. Preserve the service rank without p90 credit.
+        service = candidate.split("_", 1)[0].replace("-db", "")
+        if service in task.candidates:
+            return service
+    raise ValueError("candidate has no official representation")
+
+
+def checked_ranks(artifact, case_id, official_task, *, phase_task=None):
     task = official_to_input(official_task, case_id)
     observations = [item["observation"] for item in artifact["history"]]
     if (
@@ -110,10 +126,14 @@ def checked_ranks(artifact, case_id, official_task):
         for item in observations
     ]
     scoped_task = RCAInput.parse(
-        {"case_id": case_id, "candidates": list(task.candidates), "evidence": evidence}
+        {
+            "case_id": case_id,
+            "candidates": list((phase_task or task).candidates),
+            "evidence": evidence,
+        }
     )
     result = RCAResult.parse(artifact["result"], scoped_task)
-    return [rank.candidate for rank in result.ranking]
+    return [_official_rank(rank.candidate, task) for rank in result.ranking]
 
 
 def scoring_inputs(root, holdout=None):
@@ -155,6 +175,7 @@ def score_batch(root, directory, tools, finish, plan, *, finish_path=None, holdo
     }:
         raise ValueError("evaluation sample mismatch")
     predictions = []
+    cases = {case["case_id"]: case for case in plan["cases"]}
     for outcome in finish["outcomes"]:
         if outcome["status"] != "LIVE_COMPLETED":
             continue
@@ -165,7 +186,13 @@ def score_batch(root, directory, tools, finish, plan, *, finish_path=None, holdo
         artifact = private_read(path)
         official_id = phase_to_official[case_id]
         task = json.loads((blind / "cases" / official_id / "task.json").read_text())
-        ranks = checked_ranks(artifact, case_id, task)
+        phase_task = None
+        if holdout is not None:
+            phase_case = holdout / "blind" / case_id
+            if digest(phase_case / "task.json") != cases[case_id]["files"]["task.json"]:
+                raise ValueError("frozen blind task changed")
+            phase_task = load_task(phase_case)
+        ranks = checked_ranks(artifact, case_id, task, phase_task=phase_task)
         predictions.append({"case_id": official_id, "ranks": ranks})
     with tempfile.TemporaryDirectory(prefix="rca-score-", dir=directory) as temp:
         path = Path(temp) / "predictions.jsonl"

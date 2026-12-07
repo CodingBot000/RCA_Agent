@@ -77,8 +77,10 @@ class CaseContext:
         )
 
 
-def initial_metric_query(context: CaseContext) -> dict:
-    indicator = context.candidates[0]
+def initial_metric_query(context: CaseContext, indicator=None) -> dict:
+    indicator = context.candidates[0] if indicator is None else indicator
+    if indicator not in context.candidates:
+        raise ValueError("unapproved initial indicator")
     return {
         "kind": "metrics",
         "service": indicator.split("_", 1)[0],
@@ -90,9 +92,9 @@ def initial_metric_query(context: CaseContext) -> dict:
 
 
 def initial_signal_queries(
-    context: CaseContext, max_records: int, *, evidence_review=False, anchor=None
+    context: CaseContext, max_records: int, *, evidence_review=False, anchor=None, indicator=None
 ) -> tuple[dict, ...]:
-    metric = {**initial_metric_query(context), "limit": max_records}
+    metric = {**initial_metric_query(context, indicator), "limit": max_records}
     shared = {k: v for k, v in metric.items() if k not in {"kind", "indicator"}}
     if evidence_review:
         metric["contrast"] = True
@@ -101,8 +103,8 @@ def initial_signal_queries(
     return metric, {"kind": "logs", **shared}, {"kind": "traces", **shared}
 
 
-def metric_peak_time(context: CaseContext, rows) -> int:
-    indicator = context.candidates[0]
+def metric_peak_time(context: CaseContext, rows, indicator=None) -> int:
+    indicator = initial_metric_query(context, indicator)["indicator"]
     if not rows or any(
         set(row) != {"time", indicator}
         or type(row["time"]) is not int
@@ -198,6 +200,7 @@ def run_agent(
     seed_metrics: bool = False,
     three_signals: bool = False,
     evidence_review: bool = False,
+    review_indicator: str | None = None,
 ) -> dict[str, Any]:
     """No network/model calls; reasoning and tools are supplied by the caller."""
     if (
@@ -206,7 +209,7 @@ def run_agent(
         or not isinstance(observation_limits, ObservationLimits)
     ):
         raise TypeError("TelemetryTools, Limits and ObservationLimits required")
-    if evidence_review and not three_signals:
+    if (evidence_review and not three_signals) or (review_indicator and not evidence_review):
         raise ValueError("evidence review requires three initial signals")
     budget_limits = getattr(reasoner, "execution_limits", None)
     if callable(budget_limits):
@@ -346,7 +349,10 @@ def run_agent(
 
     def collect_signals(s: State):
         requests = initial_signal_queries(
-            context, observation_limits.max_records, evidence_review=evidence_review
+            context,
+            observation_limits.max_records,
+            evidence_review=evidence_review,
+            indicator=review_indicator,
         )
         if limits.max_tool_calls < len(requests):
             return {"failure": "tool_call_limit"}
@@ -364,7 +370,7 @@ def run_agent(
                 return {**updates, "failure": "seed_evidence_unavailable"}
             if evidence_review and observation.source == "metrics":
                 try:
-                    anchor = metric_peak_time(context, observation.records)
+                    anchor = metric_peak_time(context, observation.records, review_indicator)
                 except ValueError:
                     return {**updates, "failure": "invalid_observation"}
             state = {**state, **updates}

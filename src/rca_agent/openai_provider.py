@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict
 from rca_agent.ipc_protocol import validate_model_payload
 from rca_agent.llm_reasoner import Finish, LogsQuery, MetricsQuery, TracesQuery, hypothesis_type
 from rca_agent.model_broker import PreparedRequest, Pricing, ProviderResult, Usage
+from rca_agent.multi_evidence import bound_claim_options, uses_bound_claims
 
 
 class QueryOutput(BaseModel):
@@ -64,6 +65,8 @@ class OpenAIProvider:
         body = {
             key: value for key, value in payload.items() if key not in {"instruction", "schema"}
         }
+        if uses_bound_claims(payload["observations"]):
+            body["claim_options"] = bound_claim_options(payload["observations"])
         common = {
             "model": request.model,
             "instructions": payload["instruction"],

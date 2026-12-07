@@ -30,7 +30,12 @@ from rca_agent.model_broker import (
     ProviderResult,
     Usage,
 )
-from rca_agent.multi_evidence import is_bundle, is_expanded, uses_claim_references
+from rca_agent.multi_evidence import (
+    is_bundle,
+    is_expanded,
+    uses_bound_claims,
+    uses_claim_references,
+)
 from rca_agent.openai_provider import OpenAIProvider
 from rca_agent.secure_uds import ChannelClient, Credentials, serve
 from rca_agent.telemetry import EvidenceRegistry, TelemetryTools
@@ -131,6 +136,16 @@ class MockAPI:
             observations = data["observations"]
             if not set(self.signals) <= {item["source"] for item in observations}:
                 content = {"hypotheses": []}
+            elif uses_bound_claims(observations):
+                ranks = {}
+                for alias, item in data["claim_options"].items():
+                    ranks.setdefault(item["record_index"], alias)
+                content = {
+                    "hypotheses": [
+                        {"claim_id": alias, "explanation": "offline comparison"}
+                        for alias in ranks.values()
+                    ]
+                }
             elif is_bundle(observations):
                 metrics = observations[0]
                 expanded = is_expanded(observations)
@@ -454,7 +469,7 @@ def agent(config):
         review_indicator=config.get("review_indicator"),
         multi_review=config.get("multi_review") is True,
         expanded_metrics=config.get("expanded_metrics") is True,
-        reference_claims=config.get("reference_claims") is True,
+        reference_claims=config.get("reference_claims", False),
     )
     observed = sorted(
         {

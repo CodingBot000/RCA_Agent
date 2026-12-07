@@ -17,6 +17,7 @@ from rca_agent.integrated_worker import MAXIMUM, isolation
 from rca_agent.ipc_protocol import parse_frame, validate_model_payload, validate_request
 from rca_agent.ipc_worker import _read, _write
 from rca_agent.llm_reasoner import (
+    BOUND_INSTRUCTION,
     BUNDLE_INSTRUCTION,
     EXPANDED_INSTRUCTION,
     MODEL_INSTRUCTION,
@@ -32,6 +33,7 @@ from rca_agent.model_broker import (
     ProviderResult,
     Usage,
 )
+from rca_agent.multi_evidence import bound_claim_options, uses_bound_claims
 from rca_agent.openai_provider import QueryOutput
 from rca_agent.request_journal import RequestJournal
 from rca_agent.secure_uds import Credentials, serve
@@ -67,6 +69,7 @@ def validate_http(operation, data):
             BUNDLE_INSTRUCTION,
             EXPANDED_INSTRUCTION,
             REFERENCE_INSTRUCTION,
+            BOUND_INSTRUCTION,
         )
         or body["tools"] != []
         or body.get("service_tier", "default") != "default"
@@ -80,6 +83,13 @@ def validate_http(operation, data):
     ):
         raise ValueError("unsafe output/storage settings")
     payload = parse_frame(body["input"].encode(), MAX_RESPONSE)
+    if uses_bound_claims(payload["observations"]):
+        supplied = payload.pop("claim_options", None)
+        expected_options = bound_claim_options(payload["observations"])
+        if json.dumps(supplied, sort_keys=True) != json.dumps(expected_options, sort_keys=True):
+            raise ValueError("unapproved claim options")
+    elif "claim_options" in payload:
+        raise ValueError("unapproved claim options")
     output_type = (
         QueryOutput
         if payload["phase"] == "investigate"

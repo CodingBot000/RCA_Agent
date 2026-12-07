@@ -7,11 +7,21 @@ import pytest
 from rca_agent.contracts import ContractError
 from rca_agent.rcaeval_compat import (
     _separate,
+    normalize_exported_candidates,
     official_to_input,
     translate_predictions,
     validate_bindings,
     validate_official_blind,
 )
+
+
+def test_official_export_normalizes_case_without_collapsing_candidates():
+    task = {"candidate_services": ["API"], "candidate_indicators": ["API_CPU", "API_MEM"]}
+    normalize_exported_candidates(task)
+    assert task == {"candidate_services": ["api"], "candidate_indicators": ["api_cpu", "api_mem"]}
+    task["candidate_indicators"].append("API_CPU")
+    with pytest.raises(ContractError, match="ambiguous normalized official candidates"):
+        normalize_exported_candidates(task)
 
 
 def _id(i):

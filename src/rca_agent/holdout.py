@@ -18,10 +18,16 @@ from rca_agent.rcaeval_compat import build_export
 
 NEW_HOLDOUT = Path("phase1-data/re2-ob-heldout-v3")
 PAIRED_HOLDOUT = Path("phase1-data/re2-ob-heldout-v4")
+REFERENCE_HOLDOUT = Path("phase1-data/re2-ob-heldout-v5")
+REFERENCE_COUNT = 10
 
 
-def prepare_holdout(root, *, paired=False):
-    destination = root / (PAIRED_HOLDOUT if paired else NEW_HOLDOUT)
+def prepare_holdout(root, *, paired=False, references=False):
+    if paired and references:
+        raise ValueError("choose one holdout scope")
+    relative = REFERENCE_HOLDOUT if references else (PAIRED_HOLDOUT if paired else NEW_HOLDOUT)
+    destination = root / relative
+    count = REFERENCE_COUNT if references else 20
     if destination.exists() or destination.is_symlink():
         raise ValueError("holdout already exists")
     phase1 = root / "phase1-data"
@@ -41,10 +47,16 @@ def prepare_holdout(root, *, paired=False):
         raise ValueError("prior development provenance unavailable")
     development = {private_json(path)["source_case"] for path in paths}
     excluded = previous | legacy | development
-    if paired:
+    if paired or references:
         excluded.update(
             source_identities(
                 private_json(root / NEW_HOLDOUT / "evaluator/selection.json")
+            ).values()
+        )
+    if references:
+        excluded.update(
+            source_identities(
+                private_json(root / PAIRED_HOLDOUT / "evaluator/selection.json")
             ).values()
         )
     if not all(CASE_PATTERN.fullmatch(case) for case in excluded):
@@ -52,20 +64,21 @@ def prepare_holdout(root, *, paired=False):
     tools = root / "pilot-private-results/evaluation-tools"
     with tempfile.TemporaryDirectory(prefix="rca-holdout-", dir=phase1) as temp:
         staged = Path(temp) / "data"
-        prepare(staged, index_source=prior / "cases.parquet", excluded=tuple(excluded))
+        prepare(staged, index_source=prior / "cases.parquet", excluded=tuple(excluded), count=count)
         private = staged / "private"
-        mapping, _ = validate_private_sample(private)
+        mapping, _ = validate_private_sample(private, count=count)
         if {row["source_case"] for row in mapping} & excluded:
             raise ValueError("prior source selected")
         blind = staged / "blind"
-        export_blind(private / "raw", blind)
-        validate_blind(blind)
+        export_blind(private / "raw", blind, count=count)
+        validate_blind(blind, count=count)
         build_export(
             private,
             staged / "official-blind",
             staged / "evaluator",
             tools / "RCAEval",
             tools / "venv/bin/python",
+            count=count,
         )
         private_directory(staged)
         private_create(
@@ -78,7 +91,7 @@ def prepare_holdout(root, *, paired=False):
             },
         )
         staged.rename(destination)
-    return {"status": "HOLDOUT_PREPARED", "cases": 20, "overlap": 0}
+    return {"status": "HOLDOUT_PREPARED", "cases": count, "overlap": 0}
 
 
 if __name__ == "__main__":
@@ -86,9 +99,15 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--paired", action="store_true")
+    parser.add_argument("--references", action="store_true")
     args = parser.parse_args()
     try:
-        print(json.dumps(prepare_holdout(ROOT, paired=args.paired), sort_keys=True))
+        print(
+            json.dumps(
+                prepare_holdout(ROOT, paired=args.paired, references=args.references),
+                sort_keys=True,
+            )
+        )
     except Exception as exc:  # noqa: BLE001 - selected sources remain evaluator-only
         print(json.dumps({"status": "HOLDOUT_BLOCKED", "error_class": type(exc).__name__}))
         raise SystemExit(2) from None

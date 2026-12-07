@@ -48,6 +48,18 @@ def official_to_input(task, phase_id):
     )
 
 
+def normalize_exported_candidates(task):
+    """Match the official prediction loader's normalization in the task manifest."""
+    for key in ("candidate_services", "candidate_indicators"):
+        names = task.get(key)
+        if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+            raise ContractError("missing official candidates")
+        normalized = [name.strip().lower() for name in names]
+        if any(not name for name in normalized) or len(set(normalized)) != len(names):
+            raise ContractError("ambiguous normalized official candidates")
+        task[key] = normalized
+
+
 def _source_path(row):
     service, fault = row["root_cause_service"], row["fault"]
     case = row["source_case"]
@@ -108,11 +120,11 @@ def _separate(*paths):
         raise ContractError("private and blind paths must be separate")
 
 
-def build_export(private, blind, evaluator, source, python):
+def build_export(private, blind, evaluator, source, python, *, count=20):
     """Build official blind data, and put ID mapping and labels in evaluator only."""
     _separate(private, blind, evaluator)
     _official_check(source)
-    mapping, key = validate_private_sample(private)
+    mapping, key = validate_private_sample(private, count=count)
     if blind.exists() or blind.is_symlink() or evaluator.exists() or evaluator.is_symlink():
         raise FileExistsError("output already exists")
     evaluator.mkdir(mode=0o700, parents=True)
@@ -121,7 +133,7 @@ def build_export(private, blind, evaluator, source, python):
         source_root = stage / "source"
         source_root.mkdir()
         sanitized = stage / "sanitized"
-        export_blind(private / "raw", sanitized)
+        export_blind(private / "raw", sanitized, count=count)
         for row in mapping:
             case = sanitized / row["case_id"]
             if case.is_symlink() or not case.is_dir():
@@ -156,9 +168,9 @@ def build_export(private, blind, evaluator, source, python):
         manifest = json.loads((task_dir / "manifest.json").read_text())
         by_source = {_source_path(r): r for r in mapping}
         if (
-            len(by_source) != 20
-            or len(answers) != 20
-            or len({a.get("source") for a in answers}) != 20
+            len(by_source) != count
+            or len(answers) != count
+            or len({a.get("source") for a in answers}) != count
         ):
             raise ContractError("duplicate or missing source mapping")
         id_map = []
@@ -186,6 +198,7 @@ def build_export(private, blind, evaluator, source, python):
                 raise ContractError("duplicate official ID")
             official_ids.add(official_id)
             official_task["case_id"] = official_id
+            normalize_exported_candidates(official_task)
             (old_dir / "task.json").write_text(json.dumps(official_task, indent=2) + "\n")
             old_dir.rename(task_dir / "cases" / official_id)
             answer["case_id"] = official_id
@@ -198,13 +211,13 @@ def build_export(private, blind, evaluator, source, python):
         (task_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
         answers_file.write_text("".join(json.dumps(answer) + "\n" for answer in answers))
         if (
-            len({x["official_id"] for x in id_map}) != 20
+            len({x["official_id"] for x in id_map}) != count
             or {x["phase_id"] for x in id_map} != {r["case_id"] for r in mapping}
             or manifest.get("case_ids") != [a["case_id"] for a in answers]
         ):
             raise ContractError("mapping or manifest is not one-to-one")
-        validate_official_blind(task_dir)
-        validate_bindings(id_map, mapping, answers)
+        validate_official_blind(task_dir, count=count)
+        validate_bindings(id_map, mapping, answers, count=count)
         (evaluator / "id-map.json").write_text(json.dumps(id_map, indent=2) + "\n")
         shutil.copyfile(answers_file, evaluator / "re2-ob.answers.jsonl")
         shutil.copyfile(private / "mapping.json", evaluator / "selection.json")
@@ -255,17 +268,17 @@ def translate_predictions(rows, id_map, blind, id_scheme):
     return results
 
 
-def validate_bindings(id_map, selection, answers):
+def validate_bindings(id_map, selection, answers, *, count=20):
     """Reject a swapped ID even when the two ID sets still match."""
-    if len(id_map) != 20 or len(selection) != 20 or len(answers) != 20:
-        raise ContractError("mapping must cover 20 cases")
+    if len(id_map) != count or len(selection) != count or len(answers) != count:
+        raise ContractError(f"mapping must cover {count} cases")
     by_phase = {row["case_id"]: _source_path(row) for row in selection}
     by_official = {row["case_id"]: row["source"] for row in answers}
-    if len(by_phase) != 20 or len(by_official) != 20:
+    if len(by_phase) != count or len(by_official) != count:
         raise ContractError("duplicate selection or answer ID")
     if (
-        len({m.get("phase_id") for m in id_map}) != 20
-        or len({m.get("official_id") for m in id_map}) != 20
+        len({m.get("phase_id") for m in id_map}) != count
+        or len({m.get("official_id") for m in id_map}) != count
     ):
         raise ContractError("duplicate ID mapping")
     for mapping in id_map:
@@ -279,7 +292,7 @@ def validate_bindings(id_map, selection, answers):
             raise ContractError("phase ID points to a different source case")
 
 
-def validate_official_blind(root):
+def validate_official_blind(root, *, count=20):
     """Fail closed on unexpected files before a read-only container mount."""
     if (
         root.is_symlink()
@@ -294,8 +307,8 @@ def validate_official_blind(root):
     manifest = json.loads(manifest_path.read_text())
     ids = manifest.get("case_ids", [])
     if (
-        len(ids) != 20
-        or len(set(ids)) != 20
+        len(ids) != count
+        or len(set(ids)) != count
         or any(not isinstance(x, str) or not ID_PATTERN.fullmatch(x) for x in ids)
         or ids != sorted(ids)
     ):

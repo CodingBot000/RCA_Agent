@@ -254,13 +254,17 @@ def execute_case(root, case_dir, case, claim, profile, settings, snapshot, retai
 def settle_case(directory, case_dir, claim, profile, snapshot, result):
     rows = journal_rows(claim["volume"], snapshot["active"], claim["id"])
     usage = usage_summary(rows)
+    inp, out = usage["confirmed_input_tokens"], usage["confirmed_output_tokens"]
+    cost = Decimal(usage["confirmed_token_cost_upper_usd"])
     if (
         usage["journal"] != {"completed": 1, "sent": 0, "manual_review": 0}
         or not rows[0]["response_id"]
         or rows[0]["model"] != profile.model
-        or Decimal(usage["confirmed_token_cost_upper_usd"]) > CASE_COST
-        or usage["confirmed_input_tokens"] > profile.case_budget.max_input_tokens
-        or usage["confirmed_output_tokens"] > profile.case_budget.max_output_tokens
+        or cost != profile.pricing.cost(inp, out)
+        or cost > CASE_COST
+        or inp > min(rows[0]["input_count"], profile.case_budget.max_input_tokens)
+        or out > min(rows[0]["max_output"], profile.case_budget.max_output_tokens)
+        or inp + out > profile.case_budget.max_total_tokens
     ):
         raise ValueError("evaluation usage unresolved")
     artifacts = [p for p in case_dir.glob("*.json") if p.name != "attempt.json"]
@@ -269,13 +273,27 @@ def settle_case(directory, case_dir, claim, profile, snapshot, result):
     artifact = artifacts[0]
     status = result["status"]
     failure = result.get("failure_type") or result.get("ledger_failure") or ""
+    saved = private_read(artifact)
+    broker_rejected = (
+        status == "ANALYSIS_FAILED"
+        and saved.get("type") == "broker_failure"
+        and saved["failure"].get("channel_failure") in {"", "worker_result"}
+        and saved["failure"].get("ledger_failure")
+        in {"", "usage_unavailable", "provider_error", "invalid_provider_response"}
+    )
+    if broker_rejected:
+        failure = (
+            "worker_result_rejected"
+            if saved["failure"]["channel_failure"]
+            else (failure or "broker_response_rejected")
+        )
     settled = result.get("settled_usage")
-    journal_only = (
+    journal_only = broker_rejected or (
         failure == "invalid_model_response" and result.get("usage_status") == "JOURNAL_REQUIRED"
     )
     if (
         status not in {"LIVE_COMPLETED", "ANALYSIS_FAILED"}
-        or failure not in SAFE_REASONS
+        or failure not in SAFE_REASONS | {"worker_result_rejected", "broker_response_rejected"}
         or (
             not journal_only
             and (
@@ -322,8 +340,13 @@ def run_live(root, directory, plan):
         directory / "attempt.json",
         {"plan_digest": digest(directory / "plan.json"), "created": time.time()},
     )
-    outcomes = []
-    for ordinal, case in enumerate(plan["cases"], 1):
+    return run_remaining(root, directory, directory, plan, profile, settings, [], retained)
+
+
+def run_remaining(root, directory, segment, plan, profile, settings, outcomes, retained):
+    snapshot = plan["docker"]
+    start = len(outcomes)
+    for ordinal, case in enumerate(plan["cases"][start:], start + 1):
         try:
             check_environment(root, plan)
             case_dir, claim = case_claim(directory, ordinal, case, profile)
@@ -335,7 +358,7 @@ def run_live(root, directory, plan):
             private_create(case_dir / "outcome.json", outcome)
         except (Exception, KeyboardInterrupt) as exc:  # noqa: BLE001 - never retry ambiguous dispatch
             private_create(
-                directory / "stop.json", {"ordinal": ordinal, "error_class": type(exc).__name__}
+                segment / "stop.json", {"ordinal": ordinal, "error_class": type(exc).__name__}
             )
             break
         outcomes.append(outcome)
@@ -348,11 +371,96 @@ def run_live(root, directory, plan):
     finish = {
         "status": "COMPLETE" if len(outcomes) == COUNT else "STOPPED",
         "outcomes": outcomes,
-        "plan_digest": digest(directory / "plan.json"),
+        "plan_digest": digest(segment / "plan.json"),
         "finished_at": time.time(),
     }
-    private_create(directory / "finished.json", finish)
+    private_create(segment / "finished.json", finish)
     return public_summary(finish)
+
+
+def continued_plan(root, directory, old_plan):
+    """Reconcile paid attempts and bind a continuation of only the untouched cases."""
+    if (directory / "score.json").exists():
+        raise ValueError("evaluation was already scored")
+    previous = private_read(directory / "finished.json")
+    stop = private_read(directory / "stop.json")
+    completed = len(previous["outcomes"])
+    if (
+        previous["status"] != "STOPPED"
+        or stop["ordinal"] != completed + 1
+        or stop["ordinal"] >= COUNT
+        or previous["plan_digest"] != digest(directory / "plan.json")
+    ):
+        raise ValueError("unexpected continuation boundary")
+    expected_dirs = {f"case-{n:02d}" for n in range(1, stop["ordinal"] + 1)}
+    if {p.name for p in directory.glob("case-*")} != expected_dirs:
+        raise ValueError("later evaluation case already claimed")
+    description = describe(root)
+    if any(old_plan[k] != v for k, v in description.items() if k != "source") or (
+        private_read(mock_receipt(directory, description)) != {"cases_passed": COUNT}
+    ):
+        raise ValueError("evaluation inputs or rehearsal changed")
+    profile, settings = runtime_profile(root)
+    snapshot = old_plan["docker"]
+    retained = list(old_plan["retained_journals"])
+    claims = []
+    for ordinal, case in enumerate(old_plan["cases"][: stop["ordinal"]], 1):
+        case_dir = directory / f"case-{ordinal:02d}"
+        claim = private_read(case_dir / "attempt.json")
+        if (
+            claim["case_id"] != case["case_id"]
+            or claim["volume"] in retained
+            or Decimal(claim["reserved_total_usd"]) != ordinal * CASE_COST
+        ):
+            raise ValueError("invalid previous claim")
+        retained.append(claim["volume"])
+        claims.append((case_dir, claim))
+    if snapshot != docker_snapshot(retained):
+        raise ValueError("evaluation Docker context changed")
+    outcomes = previous["outcomes"].copy()
+    for (case_dir, claim), outcome in zip(claims[:-1], outcomes, strict=True):
+        if (
+            outcome != private_read(case_dir / "outcome.json")
+            or outcome["case_id"] != claim["case_id"]
+            or digest(directory / outcome["artifact"]) != outcome["artifact_digest"]
+            or usage_summary(journal_rows(claim["volume"], snapshot["active"], claim["id"]))
+            != {
+                key: outcome[key]
+                for key in (
+                    "journal",
+                    "confirmed_input_tokens",
+                    "confirmed_output_tokens",
+                    "confirmed_token_cost_upper_usd",
+                )
+            }
+        ):
+            raise ValueError("previous evaluation record changed")
+    case_dir, claim = claims[-1]
+    outcomes.append(
+        settle_case(directory, case_dir, claim, profile, snapshot, {"status": "ANALYSIS_FAILED"})
+    )
+    plan = {
+        **old_plan,
+        **description,
+        "commit": git_binding(root),
+        "images": image_binding(),
+        "retained_journals": retained,
+        "earlier_results": digest(directory / "finished.json"),
+    }
+    check_environment(root, plan)
+    scoring_inputs(root)
+    verify_scorer(root / TOOLS)
+    return plan, profile, settings, outcomes, retained
+
+
+def continue_live(root, directory, old_plan):
+    plan, profile, settings, outcomes, retained = continued_plan(root, directory, old_plan)
+    segment = directory / "continuation"
+    segment.mkdir(mode=0o700)
+    private_create(segment / "plan.json", plan)
+    private_create(segment / "reconciled.json", outcomes[-1])
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    return run_remaining(root, directory, segment, plan, profile, settings, outcomes, retained)
 
 
 def public_summary(finish):
@@ -361,7 +469,13 @@ def public_summary(finish):
         "status": finish["status"],
         "confirmed_model_calls": len(outcomes),
         "accepted_rankings": sum(item["status"] == "LIVE_COMPLETED" for item in outcomes),
-        "failure_types": dict(Counter(item["failure"] for item in outcomes if item["failure"])),
+        "failure_types": dict(
+            Counter(
+                item["failure"] or "broker_response_rejected"
+                for item in outcomes
+                if item["status"] == "ANALYSIS_FAILED"
+            )
+        ),
         "input_tokens": sum(item["confirmed_input_tokens"] for item in outcomes),
         "output_tokens": sum(item["confirmed_output_tokens"] for item in outcomes),
         "token_cost_upper_usd": str(
@@ -373,7 +487,7 @@ def public_summary(finish):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
-    for mode in ("mock", "prepare-live", "run-live", "score", "status"):
+    for mode in ("mock", "prepare-live", "run-live", "continue-live", "score", "status"):
         modes.add_argument("--" + mode, action="store_true")
     args = parser.parse_args()
     try:
@@ -392,13 +506,21 @@ def main():
                 plan = private_read(directory / "plan.json")
                 if args.run_live:
                     output = run_live(root, directory, plan)
+                elif args.continue_live:
+                    output = continue_live(root, directory, plan)
                 else:
-                    finish = private_read(directory / "finished.json")
-                    if finish["plan_digest"] != digest(directory / "plan.json"):
+                    segment = directory / "continuation"
+                    if not segment.exists():
+                        segment = directory
+                    finish_path = segment / "finished.json"
+                    finish = private_read(finish_path)
+                    if finish["plan_digest"] != digest(segment / "plan.json"):
                         raise ValueError("sealed evaluation plan differs")
                     output = public_summary(finish)
                     if args.score:
-                        output["score"] = score_batch(root, directory, root / TOOLS, finish, plan)
+                        output["score"] = score_batch(
+                            root, directory, root / TOOLS, finish, plan, finish_path=finish_path
+                        )
         print(json.dumps(output, sort_keys=True))
     except (Exception, KeyboardInterrupt):  # noqa: BLE001 - do not print private details
         print(json.dumps({"status": "EVALUATION_BLOCKED"}))

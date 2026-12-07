@@ -131,9 +131,11 @@ def scoring_inputs(root):
     return blind, evaluator
 
 
-def score_batch(root, directory, tools, finish, plan):
+def score_batch(root, directory, tools, finish, plan, *, finish_path=None):
     """Open real answers only after the host's immutable terminal record exists."""
-    if finish != private_read(directory / "finished.json") or finish["status"] not in {
+    if finish != private_read(finish_path or directory / "finished.json") or finish[
+        "status"
+    ] not in {
         "COMPLETE",
         "STOPPED",
     }:

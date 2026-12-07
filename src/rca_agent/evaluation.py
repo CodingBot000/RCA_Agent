@@ -55,9 +55,24 @@ BLIND = Path("phase1-data/blind-private-v2")
 DIRECTORY = Path("pilot-private-results/evaluation-re2ob-20-v1")
 MULTI_DIRECTORY = Path("pilot-private-results/evaluation-re2ob-20-v2")
 DEV_DIRECTORY = Path("pilot-private-results/multi-candidate-development")
+RECHECK_DIRECTORY = Path("pilot-private-results/multi-candidate-development-recheck")
 DEV = Path("development-data/pilot-v1/cases")
 TOOLS = Path("pilot-private-results/evaluation-tools")
 PILOT_CONFIG = Path("configs/pilot-preflight-v0.8.json")
+MULTI_CONFIG = Path("configs/multi-candidate-review.json")
+DEVELOPMENT_SCOPES = {"development", "development-recheck"}
+
+
+def output_limit(root):
+    config = json.loads((root / MULTI_CONFIG).read_text())
+    limit = config["output_tokens_per_call"]
+    if (
+        set(config) != {"output_tokens_per_call"}
+        or type(limit) is not int
+        or limit not in {1000, 2000}
+    ):
+        raise ValueError("invalid comparison output limit")
+    return limit
 
 
 def plan_case(blind, case, *, multi=False):
@@ -96,13 +111,21 @@ def plan_case(blind, case, *, multi=False):
 
 
 def blind_source(root, scope):
-    return root / {"baseline": BLIND, "holdout": NEW_HOLDOUT / "blind", "development": DEV}[scope]
+    return (
+        root
+        / {
+            "baseline": BLIND,
+            "holdout": NEW_HOLDOUT / "blind",
+            "development": DEV,
+            "development-recheck": DEV,
+        }[scope]
+    )
 
 
 def describe(root, scope="baseline"):
     blind = blind_source(root, scope)
     binding = {}
-    if scope == "development":
+    if scope in DEVELOPMENT_SCOPES:
         manifest = blind / "manifest.json"
         case = blind / private_read(manifest)["directory"]
         proof = blind.parent / "private/provenance.json"
@@ -130,6 +153,11 @@ def describe(root, scope="baseline"):
         binding["holdout_receipt"] = digest(receipt)
     if scope != "baseline":
         binding["scope"] = scope
+    planned = [plan_case(blind, case, multi=scope != "baseline") for case in cases]
+    if scope in {"development-recheck", "holdout"}:
+        binding["multi_config_digest"] = digest(root / MULTI_CONFIG)
+        for case in planned:
+            case["output_tokens"] = output_limit(root)
     return {
         **binding,
         "source": source_hash(),
@@ -137,7 +165,7 @@ def describe(root, scope="baseline"):
         "lock_digest": digest(root / "uv.lock"),
         "case_cost_usd": str(CASE_COST),
         "total_cost_usd": str(CASE_COST * len(cases)),
-        "cases": [plan_case(blind, case, multi=scope != "baseline") for case in cases],
+        "cases": planned,
     }
 
 
@@ -175,7 +203,7 @@ def run_mock(root, directory, description):
     private_create(mock_receipt(directory, description), {"cases_passed": count})
 
 
-def runtime_profile(root):
+def runtime_profile(root, scope="baseline"):
     config = json.loads((root / PILOT_CONFIG).read_text())
     values = dict(config["case_and_total_budget"])
     if (
@@ -185,10 +213,20 @@ def runtime_profile(root):
         or config["observation_limits"]["max_records"] != 5
     ):
         raise ValueError("evaluation policy changed")
+    cap = (
+        output_limit(root)
+        if scope in {"development-recheck", "holdout"}
+        else values["output_tokens_per_call"]
+    )
+    cost = CASE_COST
+    if scope == "development-recheck":
+        used = verify_failed_development(root)
+        cost -= used
     budget = replace(
-        Budget(**values, max_cost_usd=CASE_COST),
+        Budget(**values, max_cost_usd=cost),
         max_calls=1,
-        max_output_tokens=values["output_tokens_per_call"],
+        max_output_tokens=cap,
+        output_tokens_per_call=cap,
     )
     rates = CATALOG[config["model"]]
     r = config["runtime"]
@@ -216,7 +254,7 @@ def prepare_live(root, directory, description):
     count = len(description["cases"])
     if private_read(mock_receipt(directory, description)) != {"cases_passed": count}:
         raise ValueError("complete offline rehearsal required")
-    profile, _ = runtime_profile(root)
+    profile, _ = runtime_profile(root, description.get("scope", "baseline"))
     journals = local_journals()
     plan = {
         **description,
@@ -234,20 +272,58 @@ def prepare_live(root, directory, description):
 
 def preflight_scoring(root, plan):
     scope = plan.get("scope", "baseline")
-    if scope != "development":
+    if scope not in DEVELOPMENT_SCOPES:
         scoring_inputs(root, root / NEW_HOLDOUT if scope == "holdout" else None)
         verify_scorer(root / TOOLS)
     if scope == "holdout":
-        dev = root / DEV_DIRECTORY
+        dev = root / RECHECK_DIRECTORY
         validation = private_read(dev / "finished.json")
         dev_plan = private_read(dev / "plan.json")
         if (
             dev_plan["source"] != plan["source"]
+            or dev_plan["multi_config_digest"] != plan["multi_config_digest"]
             or validation["status"] != "COMPLETE"
             or public_summary(validation)["accepted_rankings"] != 1
             or dev_plan["cases"][0]["candidate_count"] < 2
         ):
             raise ValueError("multi-candidate live development verification required")
+
+
+def verify_failed_development(root):
+    """Bind the one permitted recheck to a completed, unchanged prior attempt."""
+    earlier = root / DEV_DIRECTORY
+    plan = private_read(earlier / "plan.json")
+    finished = private_read(earlier / "finished.json")
+    if (
+        finished["status"] != "COMPLETE"
+        or len(finished["outcomes"]) != 1
+        or finished["plan_digest"] != digest(earlier / "plan.json")
+    ):
+        raise ValueError("development result not sealed")
+    outcome = finished["outcomes"][0]
+    claim = private_read(earlier / "case-01/attempt.json")
+    artifact = earlier / outcome["artifact"]
+    planned = plan["cases"][0]
+    if (
+        outcome["failure"] != "output_token_limit"
+        or outcome["status"] != "ANALYSIS_FAILED"
+        or claim["case_id"] != planned["case_id"]
+        or outcome["case_id"] != planned["case_id"]
+        or outcome != private_read(earlier / "case-01/outcome.json")
+        or digest(artifact) != outcome["artifact_digest"]
+        or blind_file_hashes(root / DEV / planned["case_id"]) != planned["files"]
+    ):
+        raise ValueError("development recheck evidence changed")
+    rows = journal_rows(claim["volume"], plan["docker"]["active"], claim["id"])
+    usage = usage_summary(rows)
+    if (
+        usage["journal"] != {"completed": 1, "sent": 0, "manual_review": 0}
+        or rows[0]["model"] != plan["model"]
+        or not rows[0]["response_id"]
+        or any(usage[key] != outcome[key] for key in usage)
+    ):
+        raise ValueError("development usage changed")
+    return Decimal(usage["confirmed_token_cost_upper_usd"])
 
 
 def check_environment(root, plan):
@@ -258,6 +334,10 @@ def check_environment(root, plan):
         or plan["source"] != source_hash()
         or plan["config_digest"] != digest(root / PILOT_CONFIG)
         or plan["lock_digest"] != digest(root / "uv.lock")
+        or (
+            "multi_config_digest" in plan
+            and plan["multi_config_digest"] != digest(root / MULTI_CONFIG)
+        )
     ):
         raise ValueError("evaluation binding changed")
 
@@ -330,7 +410,7 @@ def settle_case(directory, case_dir, claim, profile, snapshot, result):
         or not rows[0]["response_id"]
         or rows[0]["model"] != profile.model
         or cost != profile.pricing.cost(inp, out)
-        or cost > CASE_COST
+        or cost > profile.case_budget.max_cost_usd
         or inp > min(rows[0]["input_count"], profile.case_budget.max_input_tokens)
         or out > min(rows[0]["max_output"], profile.case_budget.max_output_tokens)
         or inp + out > profile.case_budget.max_total_tokens
@@ -387,7 +467,7 @@ def settle_case(directory, case_dir, claim, profile, snapshot, result):
 
 def run_live(root, directory, plan):
     scope = plan.get("scope", "baseline")
-    count = 1 if scope == "development" else COUNT
+    count = 1 if scope in DEVELOPMENT_SCOPES else COUNT
     if len(plan["cases"]) != count or len({c["case_id"] for c in plan["cases"]}) != count:
         raise ValueError("unexpected evaluation sample")
     description = describe(root, scope)
@@ -398,7 +478,7 @@ def run_live(root, directory, plan):
         or any(plan[k] != v for k, v in description.items())
     ):
         raise ValueError("evaluation plan changed")
-    profile, settings = runtime_profile(root)
+    profile, settings = runtime_profile(root, scope)
     check_environment(root, plan)
     preflight_scoring(root, plan)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
@@ -479,7 +559,7 @@ def continued_plan(root, directory, old_plan):
         private_read(mock_receipt(directory, description)) != {"cases_passed": COUNT}
     ):
         raise ValueError("evaluation inputs or rehearsal changed")
-    profile, settings = runtime_profile(root)
+    profile, settings = runtime_profile(root, old_plan.get("scope", "baseline"))
     snapshot = old_plan["docker"]
     retained = list(old_plan["retained_journals"])
     claims = []
@@ -568,7 +648,9 @@ def main():
     for mode in ("mock", "prepare-live", "run-live", "continue-live", "score", "status"):
         modes.add_argument("--" + mode, action="store_true")
     parser.add_argument(
-        "--scope", choices=("baseline", "development", "holdout"), default="baseline"
+        "--scope",
+        choices=("baseline", "development", "development-recheck", "holdout"),
+        default="baseline",
     )
     args = parser.parse_args()
     try:
@@ -578,6 +660,7 @@ def main():
             / {
                 "baseline": DIRECTORY,
                 "development": DEV_DIRECTORY,
+                "development-recheck": RECHECK_DIRECTORY,
                 "holdout": MULTI_DIRECTORY,
             }[args.scope]
         )
@@ -608,7 +691,7 @@ def main():
                         raise ValueError("sealed evaluation plan differs")
                     output = public_summary(finish)
                     if args.score:
-                        if args.scope == "development":
+                        if args.scope in DEVELOPMENT_SCOPES:
                             raise ValueError("development cases have no benchmark score")
                         output["score"] = score_batch(
                             root,

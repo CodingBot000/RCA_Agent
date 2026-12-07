@@ -440,6 +440,12 @@ def run_session(
             b = runtime.case_budget if runtime is not None else fixture_budget(fault)
             if all_signals and runtime is None:
                 b = replace(b, max_calls=7, max_tool_calls=3, max_iterations=3)
+            if evaluation_case is not None and "output_tokens" in evaluation_case:
+                cap = evaluation_case["output_tokens"]
+                if runtime is None:
+                    b = replace(b, output_tokens_per_call=cap)
+                elif b.output_tokens_per_call != cap:
+                    raise ValueError("evaluation output limit changed")
             total = runtime.total_budget if runtime is not None else b
             if three_signals and min(b.max_tool_calls, total.max_tool_calls) < 3:
                 raise ValueError("three initial queries require three tool calls")

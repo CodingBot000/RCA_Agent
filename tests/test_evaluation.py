@@ -198,6 +198,31 @@ def test_recheck_uses_remaining_development_budget(tmp_path, monkeypatch):
     assert holdout.case_budget.max_cost_usd == ev.Decimal("0.05")
 
 
+def test_bound_development_reserves_one_request_after_all_prior_usage(tmp_path, monkeypatch):
+    config = tmp_path / ev.PILOT_CONFIG
+    config.parent.mkdir()
+    config.write_bytes((ev.ROOT / ev.PILOT_CONFIG).read_bytes())
+    (tmp_path / ev.MULTI_CONFIG).write_text('{"output_tokens_per_call": 2000}')
+    monkeypatch.setattr(ev, "verify_failed_development", lambda _: ev.Decimal("0.001641"))
+    verified = {
+        ev.RECHECK_DIRECTORY: ("LIVE_COMPLETED", "", "0.00165975"),
+        ev.REFERENCE_DIRECTORY: ("ANALYSIS_FAILED", "evidence_reference_invalid", "0.00241125"),
+        ev.REFERENCE_RECHECK_DIRECTORY: ("LIVE_COMPLETED", "", "0.00208200"),
+    }
+
+    def prior_cost(_root, directory, *, status, failure):
+        expected_status, expected_failure, cost = verified[directory]
+        assert (status, failure) == (expected_status, expected_failure)
+        return ev.Decimal(cost)
+
+    monkeypatch.setattr(ev, "verified_development_cost", prior_cost)
+    profile, _ = ev.runtime_profile(tmp_path, "bound-development")
+    assert profile.case_budget.max_cost_usd == ev.Decimal("0.042206")
+    assert profile.case_budget.max_calls == 1
+    assert profile.case_budget.max_retries == 0
+    assert profile.case_budget.output_tokens_per_call == 2000
+
+
 @pytest.mark.parametrize("p90", ["api_latency-90", "API_latency-90"])
 def test_scoring_translates_only_the_official_latency_equivalences(p90):
     from rca_agent.phase1 import case_id

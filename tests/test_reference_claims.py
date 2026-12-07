@@ -1,0 +1,228 @@
+import json
+from copy import deepcopy
+from decimal import Decimal
+
+import httpx
+import pytest
+
+from rca_agent.docker_integration import validate_evaluation_artifact
+from rca_agent.ipc_protocol import (
+    EvidenceValidationError,
+    IPCError,
+    validate_model_payload,
+    validate_response,
+)
+from rca_agent.llm_reasoner import (
+    Hypotheses,
+    ReferenceHypotheses,
+    model_instruction,
+    resolve_reference_response,
+)
+from rca_agent.model_broker import Pricing
+from rca_agent.openai_provider import OpenAIProvider
+
+METRIC_ID = "a" * 64
+
+
+def sample():
+    context = {
+        "case_id": "sample",
+        "start": 100,
+        "end": 105,
+        "services": ["api", "db"],
+        "candidates": ["api_cpu", "api_mem", "db_cpu"],
+    }
+    arguments = {
+        "start": 100,
+        "end": 105,
+        "limit": 3,
+        "multi_review": True,
+        "expanded_metrics": True,
+        "reference_claims": True,
+    }
+    observations = [
+        {
+            "source": source,
+            "case_id": "sample",
+            "evidence_id": eid * 64,
+            "call_id": eid * 32,
+            "arguments": dict(arguments),
+            "truncated": True,
+            "records": [record],
+        }
+        for source, eid, record in (
+            (
+                "metrics",
+                "a",
+                {
+                    "candidate": "api_cpu",
+                    "observed_value": 1.0,
+                    "alternative_1_candidate": "api_mem",
+                    "alternative_1_observed_value": 2.0,
+                },
+            ),
+            ("logs", "b", {"candidate": "api_cpu", "available": False}),
+            ("traces", "c", {"candidate": "api_cpu", "available": True, "duration": 5}),
+        )
+    ]
+    payload = {
+        "phase": "hypothesize",
+        "context": context,
+        "observations": observations,
+        "instruction": model_instruction(observations),
+        "schema": ReferenceHypotheses.model_json_schema(),
+    }
+    hypothesis = {
+        "candidate": "api_cpu",
+        "explanation": "candidate-local evidence",
+        "claims": [{"evidence_id": METRIC_ID, "record_index": 0, "field": "observed_value"}],
+    }
+    return payload, {"hypotheses": [hypothesis]}
+
+
+def exchange(payload, data):
+    metadata = {
+        "provider": "fake",
+        "model": "ipc-fixture",
+        "code_version": "ipc-test",
+        "calls": 1,
+        "input_tokens": 10,
+        "output_tokens": 10,
+        "total_tokens": 20,
+        "cost_usd": "0.02",
+        "failure": "",
+    }
+    return (
+        {"version": 1, "type": "request", "request_id": "a" * 32, "payload": payload},
+        {
+            "version": 1,
+            "type": "response",
+            "request_id": "a" * 32,
+            "content": json.dumps(data),
+            "metadata": metadata,
+            "case_metadata": metadata,
+        },
+    )
+
+
+def test_reference_resolves_exact_value_and_hosts_checked_artifact():
+    payload, data = sample()
+    response = exchange(payload, data)
+    validate_model_payload(payload)
+    validate_response(*response)
+    (ranking,) = resolve_reference_response(payload, data)
+    assert ranking["evidence_ids"] == [METRIC_ID]
+    assert type(ranking["claims"][0]["value"]) is float and ranking["claims"][0]["value"] == 1.0
+    assert "value" not in data["hypotheses"][0]["claims"][0]
+    artifact = {
+        "result": {
+            "case_id": "sample",
+            "ranking": [
+                {key: ranking[key] for key in ("candidate", "explanation", "evidence_ids")}
+            ],
+        },
+        "history": [{"observation": item} for item in payload["observations"]],
+    }
+    validate_evaluation_artifact(artifact, response)
+    artifact["result"]["ranking"][0]["evidence_ids"] = ["b" * 64]
+    with pytest.raises(IPCError, match="differs"):
+        validate_evaluation_artifact(artifact, response)
+
+
+@pytest.mark.parametrize(
+    ("change", "error"),
+    [
+        ({"evidence_id": "f" * 64}, "evidence_reference_invalid"),
+        ({"record_index": 3}, "evidence_reference_invalid"),
+        ({"field": "missing"}, "evidence_reference_invalid"),
+        ({"field": "alternative_1_observed_value"}, "evidence_candidate_mismatch"),
+        ({"evidence_id": "b" * 64, "field": "available"}, "evidence_candidate_mismatch"),
+        ({"evidence_id": "c" * 64, "field": "duration"}, "evidence_claim_missing"),
+    ],
+)
+def test_reference_retains_candidate_and_field_validation(change, error):
+    payload, data = sample()
+    data["hypotheses"][0]["claims"][0].update(change)
+    with pytest.raises(EvidenceValidationError, match=error):
+        validate_response(*exchange(payload, data))
+
+
+@pytest.mark.parametrize("change", [{"value": 1.0}, {"record_index": True}, {"record_index": -1}])
+def test_reference_output_schema_rejects_model_supplied_value_and_invalid_index(change):
+    payload, data = sample()
+    data["hypotheses"][0]["claims"][0].update(change)
+    with pytest.raises(IPCError, match="invalid model response"):
+        validate_response(*exchange(payload, data))
+
+
+def test_reference_cannot_use_observations_from_another_case():
+    payload, data = sample()
+    payload["observations"][0]["case_id"] = "other"
+    with pytest.raises(EvidenceValidationError, match="evidence_reference_invalid"):
+        validate_response(*exchange(payload, data))
+
+
+def test_only_reference_contract_eliminates_number_type_mismatch():
+    payload, canonical = sample()
+    old = deepcopy(payload)
+    for observation in old["observations"]:
+        observation["arguments"].pop("reference_claims")
+    old["schema"] = Hypotheses.model_json_schema()
+    old["instruction"] = model_instruction(old["observations"])
+    output = deepcopy(canonical)
+    output["hypotheses"][0]["evidence_ids"] = [METRIC_ID]
+    output["hypotheses"][0]["claims"][0]["value"] = 1
+    validate_model_payload(old)
+    with pytest.raises(EvidenceValidationError, match="evidence_type_mismatch"):
+        validate_response(*exchange(old, output))
+    validate_response(*exchange(payload, canonical))
+
+
+def test_count_and_completion_use_the_same_closed_reference_schema():
+    payload, data = sample()
+    requests = []
+
+    def mock(request):
+        requests.append(json.loads(request.content))
+        if request.url.path.endswith("input_tokens"):
+            return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 10})
+        return httpx.Response(
+            200,
+            json={
+                "object": "response",
+                "id": "resp_fixture",
+                "created_at": 0,
+                "model": "gpt-6-luna",
+                "status": "completed",
+                "output": [
+                    {
+                        "type": "message",
+                        "id": "msg_fixture",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [
+                            {"type": "output_text", "text": json.dumps(data), "annotations": []}
+                        ],
+                    }
+                ],
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 5,
+                    "total_tokens": 15,
+                    "input_tokens_details": {"cached_tokens": 0},
+                    "output_tokens_details": {"reasoning_tokens": 0},
+                },
+            },
+        )
+
+    p = OpenAIProvider(
+        transport=httpx.MockTransport(mock), pricing=Pricing(Decimal("0.01"), Decimal("0.02"))
+    )
+    prepared = p.prepare(payload, model="gpt-6-luna", max_output_tokens=2000)
+    assert p.input_upper_bound(prepared) == 10
+    assert json.loads(p.complete(prepared).content) == data
+    common = ("text", "input", "instructions", "model")
+    assert all(requests[0][k] == requests[1][k] for k in common)
+    claim = requests[0]["text"]["format"]["schema"]["$defs"]["ClaimReference"]
+    assert claim["additionalProperties"] is False
+    assert set(claim["required"]) == {"evidence_id", "record_index", "field"}

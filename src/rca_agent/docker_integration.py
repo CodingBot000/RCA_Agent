@@ -27,8 +27,9 @@ from rca_agent.graph import (
 from rca_agent.integrated_worker import IDENTITY, MAXIMUM
 from rca_agent.ipc_protocol import IPCError, ReplayCache, validate_request, validate_response
 from rca_agent.ipc_runner import ExecutionCounters, FrameReader, FrameWriter, IPCConfig
+from rca_agent.llm_reasoner import _parse_json, resolve_reference_response
 from rca_agent.model_broker import Budget, Pricing
-from rca_agent.multi_evidence import SIGNALS, build_bundle, bundle_arguments
+from rca_agent.multi_evidence import SIGNALS, build_bundle, bundle_arguments, uses_claim_references
 from rca_agent.telemetry import EvidenceRegistry, TelemetryTools
 
 IMAGE = "rca-offline:phase4b3b"
@@ -296,10 +297,12 @@ def blind_file_hashes(case):
     return hashes
 
 
-def validate_bundle(request, context, maximum, bundle, *, expanded=False):
+def validate_bundle(request, context, maximum, bundle, *, expanded=False, references=False):
     payload = request["payload"]
     observations = payload["observations"]
-    args = bundle_arguments(CaseContext(**context), maximum, expanded=expanded)
+    args = bundle_arguments(
+        CaseContext(**context), maximum, expanded=expanded, references=references
+    )
     if payload["phase"] != "hypothesize" or tuple(o["source"] for o in observations) != SIGNALS:
         raise IPCError("invalid multi-candidate request")
     for observation in observations:
@@ -334,10 +337,13 @@ def validate_evaluation_artifact(message, exchange):
     request, response = exchange
     payload = request["payload"]
     observed = [row.get("observation") for row in message["history"]]
-    rankings = [
-        {k: h[k] for k in ("candidate", "explanation", "evidence_ids")}
-        for h in json.loads(response["content"])["hypotheses"]
-    ]
+    data = _parse_json(response["content"])
+    hypotheses = (
+        resolve_reference_response(payload, data)
+        if uses_claim_references(payload["observations"])
+        else data["hypotheses"]
+    )
+    rankings = [{k: h[k] for k in ("candidate", "explanation", "evidence_ids")} for h in hypotheses]
     if (
         observed != payload["observations"]
         or result["case_id"] != payload["context"]["case_id"]
@@ -384,14 +390,18 @@ def run_session(
     review_indicator = None
     multi_review = False
     expanded_metrics = False
+    reference_claims = False
     if evaluation_case is not None:
         if not evidence_review or case_id != evaluation_case["case_id"]:
             raise ValueError("invalid evaluation case binding")
         multi_review = evaluation_case.get("multi_review") is True
         expanded_metrics = evaluation_case.get("expanded_metrics") is True
+        reference_claims = evaluation_case.get("reference_claims") is True
         review_indicator = evaluation_case.get("indicator")
         if expanded_metrics and not multi_review:
             raise ValueError("expanded metrics require multi-candidate review")
+        if reference_claims and not expanded_metrics:
+            raise ValueError("claim references require expanded metrics")
         if not multi_review and review_indicator is None:
             raise ValueError("missing evaluation indicator")
     if runtime is not None and (
@@ -480,6 +490,7 @@ def run_session(
                 "review_indicator": review_indicator,
                 "multi_review": multi_review,
                 "expanded_metrics": expanded_metrics,
+                "reference_claims": reference_claims,
             }
             if runtime is not None:
                 common.update(runtime.public_role_config())
@@ -821,7 +832,12 @@ print('wrong_uid_denied')
                         raise IPCError("only one model request is allowed in this trial")
                     if multi_review:
                         validate_bundle(
-                            message, context, seed_rows, bundle, expanded=expanded_metrics
+                            message,
+                            context,
+                            seed_rows,
+                            bundle,
+                            expanded=expanded_metrics,
+                            references=reference_claims,
                         )
                     else:
                         validate_three_signals(

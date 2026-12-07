@@ -218,23 +218,35 @@ class ReplayCache:
 
 def validate_model_payload(payload: dict) -> None:
     """Only the fixed instruction and approved schemas cross the broker boundary."""
-    from rca_agent.llm_reasoner import QUERY, Hypotheses, model_instruction
-    from rca_agent.multi_evidence import MAX_CANDIDATES, SIGNALS, is_bundle, is_expanded
-
-    expected = (
-        QUERY.json_schema() if payload["phase"] == "investigate" else Hypotheses.model_json_schema()
+    from rca_agent.llm_reasoner import QUERY, hypothesis_type, model_instruction
+    from rca_agent.multi_evidence import (
+        MAX_CANDIDATES,
+        SIGNALS,
+        is_bundle,
+        is_expanded,
+        uses_claim_references,
     )
+
     observations = payload["observations"]
+    expected = (
+        QUERY.json_schema()
+        if payload["phase"] == "investigate"
+        else hypothesis_type(observations).model_json_schema()
+    )
     if payload["instruction"] != model_instruction(observations) or payload["schema"] != expected:
         raise IPCError("unapproved model instruction or schema")
     if is_bundle(observations):
         context = payload["context"]
         expanded = is_expanded(observations)
+        references = uses_claim_references(observations)
         fields = {"start", "end", "limit", "multi_review"}
         if expanded:
             fields.add("expanded_metrics")
+        if references:
+            fields.add("reference_claims")
         if (
             payload["phase"] != "hypothesize"
+            or (references and not expanded)
             or tuple(obs["source"] for obs in observations) != SIGNALS
         ):
             raise IPCError("invalid multi-candidate observations")
@@ -244,6 +256,7 @@ def validate_model_payload(payload: dict) -> None:
                 set(args) != fields
                 or args["multi_review"] is not True
                 or (expanded and args["expanded_metrics"] is not True)
+                or (references and args["reference_claims"] is not True)
                 or type(args["start"]) is not int
                 or args["start"] != context["start"]
                 or type(args["end"]) is not int
@@ -276,7 +289,20 @@ def validate_response(
     """Check response envelope, both budget summaries, schema and observed claims."""
     from pydantic import ValidationError
 
-    from rca_agent.llm_reasoner import QUERY, Finish, Hypotheses, MetricsQuery, _parse_json
+    from rca_agent.llm_reasoner import (
+        QUERY,
+        Finish,
+        Hypotheses,
+        MetricsQuery,
+        _parse_json,
+        resolve_reference_response,
+    )
+    from rca_agent.multi_evidence import (
+        EvidenceViolation,
+        is_bundle,
+        uses_claim_references,
+        verify_hypotheses,
+    )
     from rca_agent.public_report import public_run_report
 
     try:
@@ -337,6 +363,9 @@ def validate_response(
                 ):
                     raise IPCError("indicator outside allowed context")
         else:
+            if uses_claim_references(payload["observations"]):
+                resolve_reference_response(payload, data)
+                return
             result = Hypotheses.model_validate(data, strict=True)
             observations = {item["evidence_id"]: item for item in payload["observations"]}
             if len(observations) != len(payload["observations"]):
@@ -359,15 +388,12 @@ def validate_response(
                         raise EvidenceValidationError("evidence_type_mismatch")
                     if record[claim.field] != claim.value:
                         raise EvidenceValidationError("evidence_value_mismatch")
-            from rca_agent.multi_evidence import EvidenceViolation, is_bundle, verify_hypotheses
-
             if is_bundle(payload["observations"]):
-                try:
-                    verify_hypotheses(
-                        [h.model_dump() for h in result.hypotheses], payload["observations"]
-                    )
-                except EvidenceViolation as exc:
-                    raise EvidenceValidationError(exc.reason) from None
+                verify_hypotheses(
+                    [h.model_dump() for h in result.hypotheses], payload["observations"]
+                )
+    except EvidenceViolation as exc:
+        raise EvidenceValidationError(exc.reason) from None
     except EvidenceValidationError:
         raise
     except (ValueError, ValidationError, TypeError, KeyError):

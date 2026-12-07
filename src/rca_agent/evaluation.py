@@ -56,11 +56,13 @@ DIRECTORY = Path("pilot-private-results/evaluation-re2ob-20-v1")
 MULTI_DIRECTORY = Path("pilot-private-results/evaluation-re2ob-20-v2")
 DEV_DIRECTORY = Path("pilot-private-results/multi-candidate-development")
 RECHECK_DIRECTORY = Path("pilot-private-results/multi-candidate-development-recheck")
+REFERENCE_DIRECTORY = Path("pilot-private-results/reference-claims-development")
 DEV = Path("development-data/pilot-v1/cases")
 TOOLS = Path("pilot-private-results/evaluation-tools")
 PILOT_CONFIG = Path("configs/pilot-preflight-v0.8.json")
 MULTI_CONFIG = Path("configs/multi-candidate-review.json")
-DEVELOPMENT_SCOPES = {"development", "development-recheck"}
+DEVELOPMENT_SCOPES = {"development", "development-recheck", "reference-development"}
+COMPARISON_SCOPES = {"development-recheck", "holdout", "reference-development"}
 
 
 def output_limit(root):
@@ -119,6 +121,7 @@ def blind_source(root, scope):
             "paired": PAIRED_HOLDOUT / "blind",
             "development": DEV,
             "development-recheck": DEV,
+            "reference-development": DEV,
         }[scope]
     )
 
@@ -155,10 +158,12 @@ def describe(root, scope="baseline"):
     if scope != "baseline":
         binding["scope"] = scope
     planned = [plan_case(blind, case, multi=scope != "baseline") for case in cases]
-    if scope in {"development-recheck", "holdout"}:
+    if scope in COMPARISON_SCOPES:
         binding["multi_config_digest"] = digest(root / MULTI_CONFIG)
         for case in planned:
             case["output_tokens"] = output_limit(root)
+            if scope == "reference-development":
+                case.update(expanded_metrics=True, reference_claims=True)
     return {
         **binding,
         "source": source_hash(),
@@ -214,15 +219,15 @@ def runtime_profile(root, scope="baseline"):
         or config["observation_limits"]["max_records"] != 5
     ):
         raise ValueError("evaluation policy changed")
-    cap = (
-        output_limit(root)
-        if scope in {"development-recheck", "holdout"}
-        else values["output_tokens_per_call"]
-    )
+    cap = output_limit(root) if scope in COMPARISON_SCOPES else values["output_tokens_per_call"]
     cost = CASE_COST
-    if scope == "development-recheck":
+    if scope in {"development-recheck", "reference-development"}:
         used = verify_failed_development(root)
         cost -= used
+    if scope == "reference-development":
+        cost -= verified_development_cost(
+            root, RECHECK_DIRECTORY, status="LIVE_COMPLETED", failure=""
+        )
     budget = replace(
         Budget(**values, max_cost_usd=cost),
         max_calls=1,
@@ -292,7 +297,13 @@ def preflight_scoring(root, plan):
 
 def verify_failed_development(root):
     """Bind the one permitted recheck to a completed, unchanged prior attempt."""
-    earlier = root / DEV_DIRECTORY
+    return verified_development_cost(
+        root, DEV_DIRECTORY, status="ANALYSIS_FAILED", failure="output_token_limit"
+    )
+
+
+def verified_development_cost(root, directory, *, status, failure):
+    earlier = root / directory
     plan = private_read(earlier / "plan.json")
     finished = private_read(earlier / "finished.json")
     if (
@@ -306,8 +317,8 @@ def verify_failed_development(root):
     artifact = earlier / outcome["artifact"]
     planned = plan["cases"][0]
     if (
-        outcome["failure"] != "output_token_limit"
-        or outcome["status"] != "ANALYSIS_FAILED"
+        outcome["failure"] != failure
+        or outcome["status"] != status
         or claim["case_id"] != planned["case_id"]
         or outcome["case_id"] != planned["case_id"]
         or outcome != private_read(earlier / "case-01/outcome.json")
@@ -650,7 +661,13 @@ def main():
         modes.add_argument("--" + mode, action="store_true")
     parser.add_argument(
         "--scope",
-        choices=("baseline", "development", "development-recheck", "holdout"),
+        choices=(
+            "baseline",
+            "development",
+            "development-recheck",
+            "reference-development",
+            "holdout",
+        ),
         default="baseline",
     )
     args = parser.parse_args()
@@ -662,6 +679,7 @@ def main():
                 "baseline": DIRECTORY,
                 "development": DEV_DIRECTORY,
                 "development-recheck": RECHECK_DIRECTORY,
+                "reference-development": REFERENCE_DIRECTORY,
                 "holdout": MULTI_DIRECTORY,
             }[args.scope]
         )

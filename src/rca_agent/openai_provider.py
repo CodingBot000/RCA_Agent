@@ -8,7 +8,7 @@ from openai.lib._parsing._responses import type_to_text_format_param
 from pydantic import BaseModel, ConfigDict
 
 from rca_agent.ipc_protocol import validate_model_payload
-from rca_agent.llm_reasoner import Finish, Hypotheses, LogsQuery, MetricsQuery, TracesQuery
+from rca_agent.llm_reasoner import Finish, LogsQuery, MetricsQuery, TracesQuery, hypothesis_type
 from rca_agent.model_broker import PreparedRequest, Pricing, ProviderResult, Usage
 
 
@@ -56,7 +56,11 @@ class OpenAIProvider:
         validate_model_payload(payload)
         if request.model not in {"gpt-6-luna", "gpt-6.1-terra"}:
             raise ValueError("unsupported model")
-        output_type = QueryOutput if payload["phase"] == "investigate" else Hypotheses
+        output_type = (
+            QueryOutput
+            if payload["phase"] == "investigate"
+            else hypothesis_type(payload["observations"])
+        )
         body = {
             key: value for key, value in payload.items() if key not in {"instruction", "schema"}
         }

@@ -161,8 +161,12 @@ def test_export_and_score_end_to_end_without_network(tmp_path, monkeypatch):
         for name in FILES:
             (case / name).write_text("123")
     monkeypatch.setattr(compat, "_official_check", lambda source: None)
-    monkeypatch.setattr(compat, "validate_private_sample", lambda path: (selection, key))
-    monkeypatch.setattr(compat, "export_blind", lambda raw, out: shutil.copytree(raw, out))
+    monkeypatch.setattr(
+        compat, "validate_private_sample", lambda path, *, count: (selection[:count], key)
+    )
+    monkeypatch.setattr(
+        compat, "export_blind", lambda raw, out, *, count: shutil.copytree(raw, out)
+    )
     monkeypatch.setattr(compat, "_csv_from_parquet", lambda src, dst: dst.write_text("mock csv"))
 
     def official_stub(source, python, args):

@@ -396,7 +396,13 @@ def run_session(
             raise ValueError("invalid evaluation case binding")
         multi_review = evaluation_case.get("multi_review") is True
         expanded_metrics = evaluation_case.get("expanded_metrics") is True
-        reference_claims = evaluation_case.get("reference_claims") is True
+        reference_claims = evaluation_case.get("reference_claims", False)
+        if (
+            reference_claims is not False
+            and reference_claims is not True
+            and reference_claims != "bound"
+        ):
+            raise ValueError("invalid claim reference mode")
         review_indicator = evaluation_case.get("indicator")
         if expanded_metrics and not multi_review:
             raise ValueError("expanded metrics require multi-candidate review")

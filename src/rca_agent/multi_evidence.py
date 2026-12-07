@@ -1,5 +1,6 @@
 """Bounded comparison of candidate metrics using only one case's blind files."""
 
+import hashlib
 import math
 import re
 from statistics import median
@@ -166,7 +167,7 @@ def bundle_arguments(context, max_records, *, expanded=False, references=False):
     if expanded:
         args["expanded_metrics"] = True
     if references:
-        args["reference_claims"] = True
+        args["reference_claims"] = references
     return args
 
 
@@ -179,7 +180,13 @@ def is_expanded(observations):
 
 
 def uses_claim_references(observations):
-    return any(obs.get("arguments", {}).get("reference_claims") is True for obs in observations)
+    return uses_bound_claims(observations) or any(
+        obs.get("arguments", {}).get("reference_claims") is True for obs in observations
+    )
+
+
+def uses_bound_claims(observations):
+    return any(obs.get("arguments", {}).get("reference_claims") == "bound" for obs in observations)
 
 
 def claim_field(record, field):
@@ -187,6 +194,32 @@ def claim_field(record, field):
     match = re.match(r"^(alternative_[12]_)", field)
     prefix = match[1] if match else ""
     return record.get(prefix + "candidate"), record.get(prefix + "available"), field[len(prefix) :]
+
+
+def bound_claim_options(observations):
+    """Derive request-local IDs for the numeric cells eligible for citation."""
+    metrics = [item for item in observations if item["source"] == "metrics"]
+    if len(metrics) != 1 or not 1 <= len(metrics[0]["records"]) <= MAX_CANDIDATES:
+        raise EvidenceViolation("evidence_reference_invalid", "invalid metrics for bound claims")
+    item = metrics[0]
+    options = {}
+    for index, row in enumerate(item["records"]):
+        for prefix in ("", "alternative_1_", "alternative_2_"):
+            candidate = row.get(prefix + "candidate")
+            if not isinstance(candidate, str) or not candidate:
+                continue
+            for field in (prefix + "observed_value", prefix + "baseline_value"):
+                value = row.get(field)
+                if type(value) not in (int, float) or not math.isfinite(value):
+                    continue
+                ref = f"{item['case_id']}\0{item['evidence_id']}\0{index}\0{field}\0{candidate}"
+                alias = "m" + hashlib.sha256(ref.encode()).hexdigest()[:16]
+                if alias in options:
+                    raise EvidenceViolation("evidence_reference_invalid", "ambiguous claim ID")
+                options[alias] = {"candidate": candidate, "record_index": index, "field": field}
+    if not options:
+        raise EvidenceViolation("evidence_reference_invalid", "no numeric bound claims")
+    return options
 
 
 def verify_hypotheses(hypotheses, observations):

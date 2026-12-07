@@ -224,6 +224,7 @@ def validate_model_payload(payload: dict) -> None:
         SIGNALS,
         is_bundle,
         is_expanded,
+        uses_bound_claims,
         uses_claim_references,
     )
 
@@ -239,6 +240,7 @@ def validate_model_payload(payload: dict) -> None:
         context = payload["context"]
         expanded = is_expanded(observations)
         references = uses_claim_references(observations)
+        bound = uses_bound_claims(observations)
         fields = {"start", "end", "limit", "multi_review"}
         if expanded:
             fields.add("expanded_metrics")
@@ -256,7 +258,14 @@ def validate_model_payload(payload: dict) -> None:
                 set(args) != fields
                 or args["multi_review"] is not True
                 or (expanded and args["expanded_metrics"] is not True)
-                or (references and args["reference_claims"] is not True)
+                or (
+                    references
+                    and (
+                        args["reference_claims"] != "bound"
+                        if bound
+                        else args["reference_claims"] is not True
+                    )
+                )
                 or type(args["start"]) is not int
                 or args["start"] != context["start"]
                 or type(args["end"]) is not int

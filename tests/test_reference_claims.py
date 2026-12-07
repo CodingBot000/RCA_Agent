@@ -6,6 +6,7 @@ import httpx
 import pytest
 
 from rca_agent.docker_integration import validate_evaluation_artifact
+from rca_agent.egress_proxy import validate_http
 from rca_agent.ipc_protocol import (
     EvidenceValidationError,
     IPCError,
@@ -15,10 +16,12 @@ from rca_agent.ipc_protocol import (
 from rca_agent.llm_reasoner import (
     Hypotheses,
     ReferenceHypotheses,
+    hypothesis_type,
     model_instruction,
     resolve_reference_response,
 )
 from rca_agent.model_broker import Pricing
+from rca_agent.multi_evidence import bound_claim_options
 from rca_agent.openai_provider import OpenAIProvider
 
 METRIC_ID = "a" * 64
@@ -198,12 +201,73 @@ def test_alternative_reference_is_mapped_to_original_evidence_id():
     assert type(result["claims"][0]["value"]) is float and result["claims"][0]["value"] == 2.0
 
 
-def test_count_and_completion_use_the_same_closed_reference_schema():
-    payload, data = sample()
+def bound_sample(case_id="sample"):
+    payload, _ = sample()
+    observations = payload["observations"]
+    payload["context"]["case_id"] = case_id
+    for item in observations:
+        item["case_id"] = case_id
+        item["arguments"]["reference_claims"] = "bound"
+    options = bound_claim_options(observations)
+    payload["schema"] = hypothesis_type(observations).model_json_schema()
+    payload["instruction"] = model_instruction(observations)
+    alias = next(key for key, item in options.items() if item["candidate"] == "api_mem")
+    return payload, {"hypotheses": [{"claim_id": alias, "explanation": "fixture"}]}
+
+
+def test_bound_id_recovers_the_matching_candidate_and_alternative_field():
+    payload, data = bound_sample()
+    validate_model_payload(payload)
+    validate_response(*exchange(payload, data))
+    (rank,) = resolve_reference_response(payload, data)
+    assert rank["candidate"] == "api_mem"
+    assert rank["claims"] == [
+        {
+            "evidence_id": METRIC_ID,
+            "record_index": 0,
+            "field": "alternative_1_observed_value",
+            "value": 2.0,
+        }
+    ]
+
+
+def test_bound_id_rejects_other_case_and_separate_candidate_override():
+    payload, data = bound_sample()
+    _, other_response = bound_sample("different")
+    with pytest.raises(IPCError, match="invalid model response"):
+        validate_response(*exchange(payload, other_response))
+    data["hypotheses"][0]["candidate"] = "api_cpu"
+    with pytest.raises(IPCError, match="invalid model response"):
+        validate_response(*exchange(payload, data))
+
+
+def test_bound_id_keeps_distinct_service_ranking_guard():
+    payload, data = bound_sample()
+    options = bound_claim_options(payload["observations"])
+    data["hypotheses"].append(
+        {
+            "claim_id": next(
+                key for key, item in options.items() if item["candidate"] == "api_cpu"
+            ),
+            "explanation": "same service",
+        }
+    )
+    with pytest.raises(EvidenceValidationError, match="evidence_rank_invalid"):
+        validate_response(*exchange(payload, data))
+
+
+@pytest.mark.parametrize("bound", [False, True])
+def test_count_and_completion_use_the_same_closed_reference_schema(bound):
+    payload, data = bound_sample() if bound else sample()
     requests = []
 
     def mock(request):
-        requests.append(json.loads(request.content))
+        body = json.loads(request.content)
+        requests.append(body)
+        validate_http(
+            "count" if request.url.path.endswith("input_tokens") else "complete",
+            {"method": request.method, "url": str(request.url), "body": body},
+        )
         if request.url.path.endswith("input_tokens"):
             return httpx.Response(200, json={"object": "response.input_tokens", "input_tokens": 10})
         return httpx.Response(
@@ -243,6 +307,28 @@ def test_count_and_completion_use_the_same_closed_reference_schema():
     assert json.loads(p.complete(prepared).content) == data
     common = ("text", "input", "instructions", "model")
     assert all(requests[0][k] == requests[1][k] for k in common)
-    claim = requests[0]["text"]["format"]["schema"]["$defs"]["ClaimReference"]
+    defs = requests[0]["text"]["format"]["schema"]["$defs"]
+    if bound:
+        claim = defs["BoundHypothesis"]
+        options = bound_claim_options(payload["observations"])
+        assert set(claim["required"]) == {"claim_id", "explanation"}
+        assert claim["additionalProperties"] is False
+        assert set(claim["properties"]["claim_id"]["enum"]) == options.keys()
+        assert json.loads(requests[0]["input"])["claim_options"] == options
+        forged = deepcopy(requests[0])
+        data = json.loads(forged["input"])
+        next(iter(data["claim_options"].values()))["record_index"] = 2
+        forged["input"] = json.dumps(data)
+        with pytest.raises(ValueError, match="unapproved claim options"):
+            validate_http(
+                "count",
+                {
+                    "method": "POST",
+                    "url": "https://api.openai.com/v1/responses/input_tokens",
+                    "body": forged,
+                },
+            )
+        return
+    claim = defs["ClaimReference"]
     assert claim["additionalProperties"] is False
     assert set(claim["required"]) == {"evidence_id", "record_index", "field"}

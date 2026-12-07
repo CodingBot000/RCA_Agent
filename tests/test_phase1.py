@@ -56,6 +56,18 @@ def test_private_selection_excludes_public_sample_and_requires_key():
         select_cases(rows[:-1], key)
 
 
+def test_small_exhaustive_holdout_includes_every_unused_source():
+    rows = sample_rows()
+    legacy = {r["case"] for r in _legacy_select_cases(rows)}
+    pool = [r["case"] for r in rows if r["case"] not in legacy]
+    excluded, unused = pool[:-10], set(pool[-10:])
+    chosen = select_cases(rows, b"x" * 32, excluded, count=10)
+    assert {r["case"] for r in chosen} == unused
+    assert chosen == select_cases(list(reversed(rows)), b"x" * 32, excluded, count=10)
+    with pytest.raises(ValueError, match="complete remaining pool"):
+        select_cases(rows, b"x" * 32, excluded[:-1], count=10)
+
+
 @pytest.fixture
 def raw_cases(tmp_path, monkeypatch):
     from rca_agent import phase1

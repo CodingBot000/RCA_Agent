@@ -7,11 +7,21 @@ import pytest
 from rca_agent.contracts import ContractError
 from rca_agent.rcaeval_compat import (
     _separate,
+    normalize_exported_candidates,
     official_to_input,
     translate_predictions,
     validate_bindings,
     validate_official_blind,
 )
+
+
+def test_official_export_normalizes_case_without_collapsing_candidates():
+    task = {"candidate_services": ["API"], "candidate_indicators": ["API_CPU", "API_MEM"]}
+    normalize_exported_candidates(task)
+    assert task == {"candidate_services": ["api"], "candidate_indicators": ["api_cpu", "api_mem"]}
+    task["candidate_indicators"].append("API_CPU")
+    with pytest.raises(ContractError, match="ambiguous normalized official candidates"):
+        normalize_exported_candidates(task)
 
 
 def _id(i):
@@ -151,8 +161,12 @@ def test_export_and_score_end_to_end_without_network(tmp_path, monkeypatch):
         for name in FILES:
             (case / name).write_text("123")
     monkeypatch.setattr(compat, "_official_check", lambda source: None)
-    monkeypatch.setattr(compat, "validate_private_sample", lambda path: (selection, key))
-    monkeypatch.setattr(compat, "export_blind", lambda raw, out: shutil.copytree(raw, out))
+    monkeypatch.setattr(
+        compat, "validate_private_sample", lambda path, *, count: (selection[:count], key)
+    )
+    monkeypatch.setattr(
+        compat, "export_blind", lambda raw, out, *, count: shutil.copytree(raw, out)
+    )
     monkeypatch.setattr(compat, "_csv_from_parquet", lambda src, dst: dst.write_text("mock csv"))
 
     def official_stub(source, python, args):

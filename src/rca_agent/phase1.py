@@ -74,11 +74,15 @@ def case_id(key: bytes, domain: str, source_case: str) -> str:
     return "re2-ob-v2-" + _keyed_order(key, domain, source_case)[:32]
 
 
-def select_cases(rows: list[dict], key: bytes, excluded=()) -> list[dict]:
+def select_cases(rows: list[dict], key: bytes, excluded=(), *, count=20) -> list[dict]:
     """Select 20 non-legacy cases using a private key and balanced fault strata."""
     legacy = {r["case"] for r in _legacy_select_cases(rows)}
     legacy.update(excluded)
     pool = [r for r in rows if r.get("dataset") == "RE2-OB" and r["case"] not in legacy]
+    if count != 20:
+        if not 1 <= count < 20 or len(pool) != count:
+            raise ValueError("comparison requires the complete remaining pool")
+        return sorted(pool, key=lambda r: _keyed_order(key, "phase-order", r["case"]))
     groups = {f: [r for r in pool if r["fault"] == f] for f in FAULTS}
     order = sorted(FAULTS, key=lambda f: _keyed_order(key, "fault", f))
     extra = [fault for fault in order if len(groups[fault]) >= 4][:2]
@@ -130,7 +134,7 @@ def download_file(url: str, path: Path) -> None:
 
 
 def prepare(
-    destination: Path, key_path: Path | None = None, *, index_source=None, excluded=()
+    destination: Path, key_path: Path | None = None, *, index_source=None, excluded=(), count=20
 ) -> None:
     """Download a secret sample; an existing private key can reproduce it."""
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -148,7 +152,7 @@ def prepare(
     fd = os.open(output_key, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(key)
-    selected = select_cases(read_index(index), key, excluded)
+    selected = select_cases(read_index(index), key, excluded, count=count)
     if excluded:
         if not all(CASE_PATTERN.fullmatch(name) for name in excluded):
             raise ContractError("invalid excluded source")
@@ -184,7 +188,7 @@ def prepare(
     index.rename(private / "cases.parquet")
 
 
-def validate_private_sample(private: Path) -> tuple[list[dict], bytes]:
+def validate_private_sample(private: Path, *, count=20) -> tuple[list[dict], bytes]:
     index = private / "cases.parquet"
     mapping_file = private / "mapping.json"
     if private.is_symlink() or index.is_symlink() or mapping_file.is_symlink():
@@ -200,7 +204,7 @@ def validate_private_sample(private: Path) -> tuple[list[dict], bytes]:
         not isinstance(name, str) or not CASE_PATTERN.fullmatch(name) for name in excluded
     ):
         raise ContractError("invalid excluded source")
-    selected = select_cases(read_index(index), key, excluded)
+    selected = select_cases(read_index(index), key, excluded, count=count)
     mapping = json.loads(mapping_file.read_text())
     expected = [
         {
@@ -211,12 +215,12 @@ def validate_private_sample(private: Path) -> tuple[list[dict], bytes]:
         }
         for item in selected
     ]
-    if mapping != expected or len({item["case_id"] for item in expected}) != 20:
+    if mapping != expected or len({item["case_id"] for item in expected}) != count:
         raise ContractError("private mapping does not match secret selection")
     return mapping, key
 
 
-def export_blind(raw: Path, output: Path) -> None:
+def export_blind(raw: Path, output: Path, *, count=20) -> None:
     """Export transformed v2 data; host must mount only output read-only."""
     import pyarrow.parquet as pq
 
@@ -224,10 +228,10 @@ def export_blind(raw: Path, output: Path) -> None:
 
     if raw.is_symlink() or not raw.is_dir():
         raise ContractError("raw must be a directory")
-    mapping, key = validate_private_sample(raw.parent)
+    mapping, key = validate_private_sample(raw.parent, count=count)
     expected = {item["case_id"] for item in mapping}
     if {p.name for p in raw.iterdir()} != expected:
-        raise ContractError("expected exactly 20 private cases")
+        raise ContractError(f"expected exactly {count} private cases")
     known_times = set(
         pq.read_table(raw.parent / "cases.parquet", columns=["inject_time"])[
             "inject_time"
@@ -294,13 +298,13 @@ def load_task(case: Path) -> RCAInput:
     return RCAInput.parse(json.loads((case / "task.json").read_text(encoding="utf-8")))
 
 
-def validate_blind(root: Path) -> None:
+def validate_blind(root: Path, *, count=20) -> None:
     """Reject unexpected files before giving this directory to a container."""
     if root.is_symlink() or not root.is_dir():
         raise ContractError("blind directory must be a real directory")
     expected = {p.name for p in root.iterdir()}
-    if len(expected) != 20 or any(not CASE_ID_PATTERN.fullmatch(name) for name in expected):
-        raise ContractError("expected exactly 20 private v2 blind cases")
+    if len(expected) != count or any(not CASE_ID_PATTERN.fullmatch(name) for name in expected):
+        raise ContractError(f"expected exactly {count} private v2 blind cases")
     for case_id in sorted(expected):
         case = root / case_id
         if case.is_symlink() or not case.is_dir():

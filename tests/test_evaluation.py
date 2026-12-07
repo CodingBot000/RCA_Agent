@@ -198,7 +198,8 @@ def test_recheck_uses_remaining_development_budget(tmp_path, monkeypatch):
     assert holdout.case_budget.max_cost_usd == ev.Decimal("0.05")
 
 
-def test_scoring_translates_only_the_official_latency_equivalences():
+@pytest.mark.parametrize("p90", ["api_latency-90", "API_latency-90"])
+def test_scoring_translates_only_the_official_latency_equivalences(p90):
     from rca_agent.phase1 import case_id
 
     cid = case_id(b"x" * 32, "test", "fixture")
@@ -209,7 +210,7 @@ def test_scoring_translates_only_the_official_latency_equivalences():
     phase = RCAInput.parse(
         {
             "case_id": cid,
-            "candidates": ["api_latency-90", "db_latency-50"],
+            "candidates": [p90, "db_latency-50"],
             "evidence": [{"id": "metadata", "content": "blind"}],
         }
     )
@@ -231,7 +232,7 @@ def test_scoring_translates_only_the_official_latency_equivalences():
             "case_id": cid,
             "tool_calls": [],
             "ranking": [
-                {"candidate": "api_latency-90", "evidence_ids": ["metrics"], "explanation": "hit"},
+                {"candidate": p90, "evidence_ids": ["metrics"], "explanation": "hit"},
                 {
                     "candidate": "db_latency-50",
                     "evidence_ids": ["metrics"],

@@ -98,6 +98,7 @@ def verify_scorer(tools):
 
 
 def _official_rank(candidate, task):
+    candidate = candidate.strip().lower()
     if candidate in task.candidates:
         return candidate
     if candidate.endswith("_latency-90"):
@@ -136,7 +137,7 @@ def checked_ranks(artifact, case_id, official_task, *, phase_task=None):
     return [_official_rank(rank.candidate, task) for rank in result.ranking]
 
 
-def scoring_inputs(root, holdout=None):
+def scoring_inputs(root, holdout=None, *, count=20):
     """Check scoring layout without reading real answers or mappings."""
     blind = root / "phase1-data/official-blind-private-v2"
     evaluator = root / "phase1-data/official-evaluator-private-v2"
@@ -149,7 +150,7 @@ def scoring_inputs(root, holdout=None):
         info = (evaluator / name).lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise ValueError("unsafe evaluator input")
-    validate_official_blind(blind)
+    validate_official_blind(blind, count=count)
     return blind, evaluator
 
 
@@ -162,12 +163,13 @@ def score_batch(root, directory, tools, finish, plan, *, finish_path=None, holdo
         "STOPPED",
     }:
         raise ValueError("evaluation is not sealed")
-    blind, evaluator = scoring_inputs(root, holdout)
+    count = len(plan["cases"])
+    blind, evaluator = scoring_inputs(root, holdout, count=count)
     mapping = json.loads((evaluator / "id-map.json").read_text())
     selection = json.loads((evaluator / "selection.json").read_text())
     answer_path = evaluator / "re2-ob.answers.jsonl"
     answers = read_jsonl(answer_path)
-    validate_bindings(mapping, selection, answers)
+    validate_bindings(mapping, selection, answers, count=count)
     manifest = json.loads((blind / "manifest.json").read_text())["case_ids"]
     phase_to_official = {item["phase_id"]: item["official_id"] for item in mapping}
     if [item["case_id"] for item in answers] != manifest or set(phase_to_official) != {

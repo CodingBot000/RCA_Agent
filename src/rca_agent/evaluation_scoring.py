@@ -137,7 +137,7 @@ def checked_ranks(artifact, case_id, official_task, *, phase_task=None):
     return [_official_rank(rank.candidate, task) for rank in result.ranking]
 
 
-def scoring_inputs(root, holdout=None, *, count=20):
+def scoring_inputs(root, holdout=None, *, count=20, dataset="RE2-OB"):
     """Check scoring layout without reading real answers or mappings."""
     blind = root / "phase1-data/official-blind-private-v2"
     evaluator = root / "phase1-data/official-evaluator-private-v2"
@@ -146,11 +146,19 @@ def scoring_inputs(root, holdout=None, *, count=20):
     info = evaluator.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("unsafe evaluator directory")
-    for name in ("re2-ob.answers.jsonl", "id-map.json", "selection.json"):
+    if dataset not in {"RE2-OB", "RE2-TT"}:
+        raise ValueError("unapproved scoring dataset")
+    for name in (dataset.lower() + ".answers.jsonl", "id-map.json", "selection.json"):
         info = (evaluator / name).lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
             raise ValueError("unsafe evaluator input")
     validate_official_blind(blind, count=count)
+    if dataset == "RE2-TT":
+        manifest = json.loads((blind / "manifest.json").read_text())
+        if manifest.get("dataset") != "re2-tt" or any(
+            not case.startswith("re2-tt-v2-") for case in manifest["case_ids"]
+        ):
+            raise ValueError("Train Ticket scoring manifest mismatch")
     return blind, evaluator
 
 
@@ -164,12 +172,15 @@ def score_batch(root, directory, tools, finish, plan, *, finish_path=None, holdo
     }:
         raise ValueError("evaluation is not sealed")
     count = len(plan["cases"])
-    blind, evaluator = scoring_inputs(root, holdout, count=count)
+    dataset = plan.get("dataset", "RE2-OB")
+    blind, evaluator = scoring_inputs(root, holdout, count=count, dataset=dataset)
     mapping = json.loads((evaluator / "id-map.json").read_text())
     selection = json.loads((evaluator / "selection.json").read_text())
-    answer_path = evaluator / "re2-ob.answers.jsonl"
+    answer_path = evaluator / (dataset.lower() + ".answers.jsonl")
     answers = read_jsonl(answer_path)
-    validate_bindings(mapping, selection, answers, count=count)
+    if dataset == "RE2-TT" and any(answer.get("dataset") != "re2-tt" for answer in answers):
+        raise ValueError("Train Ticket answers differ from the evaluation dataset")
+    validate_bindings(mapping, selection, answers, count=count, dataset=dataset)
     manifest = json.loads((blind / "manifest.json").read_text())["case_ids"]
     phase_to_official = {item["phase_id"]: item["official_id"] for item in mapping}
     if [item["case_id"] for item in answers] != manifest or set(phase_to_official) != {

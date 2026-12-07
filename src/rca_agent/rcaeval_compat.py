@@ -60,12 +60,15 @@ def normalize_exported_candidates(task):
         task[key] = normalized
 
 
-def _source_path(row):
+def _source_path(row, dataset="RE2-OB"):
     service, fault = row["root_cause_service"], row["fault"]
     case = row["source_case"]
     if not re.fullmatch(r"[a-z0-9-]+", service) or not re.fullmatch(r"[a-z0-9]+", fault):
         raise ContractError("invalid source metadata")
-    match = re.fullmatch(rf"re2ob_{re.escape(service)}_{re.escape(fault)}_(\d+)", case)
+    if dataset not in {"RE2-OB", "RE2-TT"}:
+        raise ContractError("unknown source dataset")
+    prefix = dataset.lower().replace("-", "")
+    match = re.fullmatch(rf"{prefix}_{re.escape(service)}_{re.escape(fault)}_(\d+)", case)
     if not match:
         raise ContractError("source does not match labels")
     return f"{service}_{fault}/{match.group(1)}"
@@ -120,11 +123,14 @@ def _separate(*paths):
         raise ContractError("private and blind paths must be separate")
 
 
-def build_export(private, blind, evaluator, source, python, *, count=20):
+def build_export(private, blind, evaluator, source, python, *, count=20, dataset="RE2-OB"):
     """Build official blind data, and put ID mapping and labels in evaluator only."""
     _separate(private, blind, evaluator)
     _official_check(source)
-    mapping, key = validate_private_sample(private, count=count)
+    if dataset not in {"RE2-OB", "RE2-TT"}:
+        raise ContractError("unknown official dataset")
+    official_dataset = dataset.lower()
+    mapping, key = validate_private_sample(private, count=count, dataset=dataset)
     if blind.exists() or blind.is_symlink() or evaluator.exists() or evaluator.is_symlink():
         raise FileExistsError("output already exists")
     evaluator.mkdir(mode=0o700, parents=True)
@@ -133,12 +139,12 @@ def build_export(private, blind, evaluator, source, python, *, count=20):
         source_root = stage / "source"
         source_root.mkdir()
         sanitized = stage / "sanitized"
-        export_blind(private / "raw", sanitized, count=count)
+        export_blind(private / "raw", sanitized, count=count, dataset=dataset)
         for row in mapping:
             case = sanitized / row["case_id"]
             if case.is_symlink() or not case.is_dir():
                 raise ContractError("invalid sanitized case")
-            dest = source_root / _source_path(row)
+            dest = source_root / _source_path(row, dataset)
             dest.mkdir(parents=True)
             for original, target in (
                 ("metrics.parquet", "data.csv"),
@@ -154,7 +160,7 @@ def build_export(private, blind, evaluator, source, python, *, count=20):
             [
                 "export",
                 "--dataset",
-                "re2-ob",
+                official_dataset,
                 "--out",
                 str(exported),
                 "--data-root",
@@ -162,11 +168,11 @@ def build_export(private, blind, evaluator, source, python, *, count=20):
                 "--copy",
             ],
         )
-        task_dir = exported / "re2-ob"
-        answers_file = exported / "re2-ob.answers.jsonl"
+        task_dir = exported / official_dataset
+        answers_file = exported / (official_dataset + ".answers.jsonl")
         answers = read_jsonl(answers_file)
         manifest = json.loads((task_dir / "manifest.json").read_text())
-        by_source = {_source_path(r): r for r in mapping}
+        by_source = {_source_path(r, dataset): r for r in mapping}
         if (
             len(by_source) != count
             or len(answers) != count
@@ -181,7 +187,7 @@ def build_export(private, blind, evaluator, source, python, *, count=20):
             if (
                 row is None
                 or not isinstance(old_official_id, str)
-                or not re.fullmatch(r"re2-ob-\d{4}", old_official_id)
+                or not re.fullmatch(rf"{official_dataset}-\d{{4}}", old_official_id)
             ):
                 raise ContractError("unknown official source or ID")
             if (
@@ -217,9 +223,9 @@ def build_export(private, blind, evaluator, source, python, *, count=20):
         ):
             raise ContractError("mapping or manifest is not one-to-one")
         validate_official_blind(task_dir, count=count)
-        validate_bindings(id_map, mapping, answers, count=count)
+        validate_bindings(id_map, mapping, answers, count=count, dataset=dataset)
         (evaluator / "id-map.json").write_text(json.dumps(id_map, indent=2) + "\n")
-        shutil.copyfile(answers_file, evaluator / "re2-ob.answers.jsonl")
+        shutil.copyfile(answers_file, evaluator / (official_dataset + ".answers.jsonl"))
         shutil.copyfile(private / "mapping.json", evaluator / "selection.json")
         blind.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(task_dir), str(blind))
@@ -268,11 +274,11 @@ def translate_predictions(rows, id_map, blind, id_scheme):
     return results
 
 
-def validate_bindings(id_map, selection, answers, *, count=20):
+def validate_bindings(id_map, selection, answers, *, count=20, dataset="RE2-OB"):
     """Reject a swapped ID even when the two ID sets still match."""
     if len(id_map) != count or len(selection) != count or len(answers) != count:
         raise ContractError(f"mapping must cover {count} cases")
-    by_phase = {row["case_id"]: _source_path(row) for row in selection}
+    by_phase = {row["case_id"]: _source_path(row, dataset) for row in selection}
     by_official = {row["case_id"]: row["source"] for row in answers}
     if len(by_phase) != count or len(by_official) != count:
         raise ContractError("duplicate selection or answer ID")

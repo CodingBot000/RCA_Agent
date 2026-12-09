@@ -10,6 +10,7 @@ from rca_agent.graph import CaseContext
 from rca_agent.ipc_protocol import IPCError
 from rca_agent.multi_evidence import (
     GUARDED_TAIL_SELECTION,
+    OPERATION_SELECTION,
     TAIL_SELECTION,
     bound_claim_options,
     build_bundle,
@@ -278,3 +279,24 @@ def test_tail_guard_keeps_candidate_with_stronger_sustained_delay(tools, incumbe
         build_bundle(tools.case, ctx, 5, expanded=True, network_selection=GUARDED_TAIL_SELECTION)
         == current
     )
+
+
+def test_operation_selection_separates_operation_mix_from_within_operation_delay(tools):
+    ctx = build_fixture(tools)
+    period = [101_000_000] * 50 + [110_000_000] * 50
+    pq.write_table(
+        pa.table(
+            {
+                "startTime": period * 3,
+                "serviceName": ["idle"] * 300,
+                "operationName": ["slow"] * 200 + ["affected"] * 100,
+                "duration": [1_000] * 200 + [100] * 50 + [300] * 50,
+            }
+        ),
+        tools.case / "traces.parquet",
+    )
+    current = build_bundle(tools.case, ctx, 5, expanded=True)
+    assert build_bundle(tools.case, ctx, 5, expanded=True, network_selection=True) == current
+    changed = build_bundle(tools.case, ctx, 5, expanded=True, network_selection=OPERATION_SELECTION)
+    assert all(current[source][:2] == changed[source][:2] for source in current)
+    assert changed["metrics"][-1]["service"] == "idle"

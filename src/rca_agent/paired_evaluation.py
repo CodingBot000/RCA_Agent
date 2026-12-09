@@ -19,12 +19,18 @@ from rca_agent.holdout import (
     BOUND_HOLDOUT,
     GUARDED_HOLDOUT,
     NETWORK_HOLDOUT,
+    OPERATION_HOLDOUT,
     PAIRED_HOLDOUT,
     REFERENCE_COUNT,
     REFERENCE_HOLDOUT,
     TAIL_HOLDOUT,
 )
-from rca_agent.multi_evidence import GUARDED_TAIL_SELECTION, TAIL_SELECTION, build_bundle
+from rca_agent.multi_evidence import (
+    GUARDED_TAIL_SELECTION,
+    OPERATION_SELECTION,
+    TAIL_SELECTION,
+    build_bundle,
+)
 from rca_agent.phase1 import REVISION, validate_blind
 from rca_agent.pilot_recovery import verify_empty_journal
 from rca_agent.telemetry import EvidenceRegistry, TelemetryTools
@@ -99,7 +105,22 @@ GUARDED_COMPARISON = Comparison(
     30,
     "RE2-TT",
 )
-NETWORK_VARIANTS = {"network": True, "tail": TAIL_SELECTION, "guarded": GUARDED_TAIL_SELECTION}
+OPERATION_COMPARISON = Comparison(
+    "operation",
+    OPERATION_HOLDOUT,
+    Path("pilot-private-results/paired-operation-v1"),
+    "operation-paired",
+    ("current", "operation"),
+    10,
+    50,
+    "RE2-TT",
+)
+NETWORK_VARIANTS = {
+    "operation": OPERATION_SELECTION,
+    "network": True,
+    "tail": TAIL_SELECTION,
+    "guarded": GUARDED_TAIL_SELECTION,
+}
 
 
 def variants(ordinal, comparison=METRIC_COMPARISON):
@@ -127,6 +148,7 @@ def describe(root, comparison=METRIC_COMPARISON):
         or receipt["overlaps"] != 0
         or receipt["excluded_prior_sources"] < comparison.prior_sources
         or receipt.get("dataset", "RE2-OB") != comparison.dataset
+        or (comparison == OPERATION_COMPARISON and receipt.get("operation_focus") is not True)
         or (
             comparison.name in NETWORK_VARIANTS
             and (
@@ -559,6 +581,7 @@ def main():
         "network": NETWORK_COMPARISON,
         "tail": TAIL_COMPARISON,
         "guarded": GUARDED_COMPARISON,
+        "operation": OPERATION_COMPARISON,
     }[args.comparison]
     directory = root / comparison.directory
     try:

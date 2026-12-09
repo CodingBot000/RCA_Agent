@@ -120,7 +120,11 @@ def select_cases(
         return sorted(pool, key=lambda r: _keyed_order(key, "phase-order", r["case"]))
     groups = {f: [r for r in pool if r["fault"] == f] for f in FAULTS}
     order = sorted(FAULTS, key=lambda f: _keyed_order(key, "fault", f))
-    if network_focus:
+    if network_focus == "remaining-network":
+        if count != 10:
+            raise ValueError("remaining network cohort size differs")
+        quotas = {fault: 1 if fault in {"delay", "loss"} else 2 for fault in FAULTS}
+    elif network_focus:
         quotas = {
             fault: (3 if fault in {"delay", "loss"} else 1) * (count // 10) for fault in FAULTS
         }

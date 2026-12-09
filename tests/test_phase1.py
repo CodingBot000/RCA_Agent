@@ -102,6 +102,18 @@ def test_train_ticket_selection_is_balanced_and_requires_three_signals():
         "socket": 1,
     }
     assert not (excluded & {row["case"] for row in network})
+    rest = select_cases(
+        rows, b"x" * 32, excluded, count=10, dataset="RE2-TT", network_focus="remaining-network"
+    )
+    assert Counter(row["fault"] for row in rest) == {
+        "cpu": 2,
+        "delay": 1,
+        "disk": 2,
+        "loss": 1,
+        "mem": 2,
+        "socket": 2,
+    }
+    assert not (excluded & {row["case"] for row in rest})
 
 
 @pytest.fixture

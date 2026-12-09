@@ -30,8 +30,8 @@ from rca_agent.ipc_runner import ExecutionCounters, FrameReader, FrameWriter, IP
 from rca_agent.llm_reasoner import _parse_json, resolve_reference_response
 from rca_agent.model_broker import Budget, Pricing
 from rca_agent.multi_evidence import (
+    NETWORK_SELECTIONS,
     SIGNALS,
-    TAIL_SELECTIONS,
     build_bundle,
     bundle_arguments,
     uses_claim_references,
@@ -405,9 +405,9 @@ def run_session(
         expanded_metrics = evaluation_case.get("expanded_metrics") is True
         reference_claims = evaluation_case.get("reference_claims", False)
         network_selection = evaluation_case.get("network_selection", False)
-        if (type(network_selection) is not bool and network_selection not in TAIL_SELECTIONS) or (
-            network_selection and reference_claims != "bound"
-        ):
+        if (
+            type(network_selection) is not bool and network_selection not in NETWORK_SELECTIONS
+        ) or (network_selection and reference_claims != "bound"):
             raise ValueError("network selection requires bound claims")
         if (
             reference_claims is not False

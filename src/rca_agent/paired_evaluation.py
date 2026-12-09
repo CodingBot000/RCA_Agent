@@ -17,13 +17,14 @@ from rca_agent.evaluation_scoring import score_batch, scoring_inputs, verify_sco
 from rca_agent.graph import CaseContext
 from rca_agent.holdout import (
     BOUND_HOLDOUT,
+    GUARDED_HOLDOUT,
     NETWORK_HOLDOUT,
     PAIRED_HOLDOUT,
     REFERENCE_COUNT,
     REFERENCE_HOLDOUT,
     TAIL_HOLDOUT,
 )
-from rca_agent.multi_evidence import TAIL_SELECTION, build_bundle
+from rca_agent.multi_evidence import GUARDED_TAIL_SELECTION, TAIL_SELECTION, build_bundle
 from rca_agent.phase1 import REVISION, validate_blind
 from rca_agent.pilot_recovery import verify_empty_journal
 from rca_agent.telemetry import EvidenceRegistry, TelemetryTools
@@ -88,6 +89,18 @@ TAIL_COMPARISON = Comparison(
     "RE2-TT",
 )
 
+GUARDED_COMPARISON = Comparison(
+    "guarded",
+    GUARDED_HOLDOUT,
+    Path("pilot-private-results/paired-guarded-tail-v1"),
+    "guarded-tail-paired",
+    ("current", "guarded"),
+    20,
+    30,
+    "RE2-TT",
+)
+NETWORK_VARIANTS = {"network": True, "tail": TAIL_SELECTION, "guarded": GUARDED_TAIL_SELECTION}
+
 
 def variants(ordinal, comparison=METRIC_COMPARISON):
     return comparison.arms if ordinal % 2 else comparison.arms[::-1]
@@ -115,7 +128,7 @@ def describe(root, comparison=METRIC_COMPARISON):
         or receipt["excluded_prior_sources"] < comparison.prior_sources
         or receipt.get("dataset", "RE2-OB") != comparison.dataset
         or (
-            comparison in (NETWORK_COMPARISON, TAIL_COMPARISON)
+            comparison.name in NETWORK_VARIANTS
             and (
                 receipt.get("network_focus") is not True
                 or receipt.get("excluded_train_ticket_sources") != comparison.prior_sources
@@ -139,13 +152,13 @@ def describe(root, comparison=METRIC_COMPARISON):
             r["candidate"] for r in expanded["metrics"]
         ] or frozen != blind_file_hashes(case):
             raise ValueError("paired primary candidates or input changed")
-        if comparison in (NETWORK_COMPARISON, TAIL_COMPARISON):
+        if comparison.name in NETWORK_VARIANTS:
             enhanced = build_bundle(
                 case,
                 context,
                 profile.observation_limits.max_records,
                 expanded=True,
-                network_selection=TAIL_SELECTION if comparison == TAIL_COMPARISON else True,
+                network_selection=NETWORK_VARIANTS[comparison.name],
             )
             if any(expanded[signal][:2] != enhanced[signal][:2] for signal in expanded):
                 raise ValueError("network selection changed protected candidates")
@@ -178,12 +191,12 @@ def case_variant(case, arm, comparison=METRIC_COMPARISON):
         raise ValueError("unexpected comparison arm")
     if comparison == REFERENCE_COMPARISON:
         return {**case, "expanded_metrics": True, "reference_claims": arm == "reference"}
-    if comparison in (NETWORK_COMPARISON, TAIL_COMPARISON):
+    if comparison.name in NETWORK_VARIANTS:
         return {
             **case,
             "expanded_metrics": True,
             "reference_claims": "bound",
-            "network_selection": TAIL_SELECTION if arm == "tail" else arm == "network",
+            "network_selection": NETWORK_VARIANTS.get(arm, False),
         }
     if comparison.name == "bound":
         return {
@@ -533,7 +546,7 @@ def main():
         modes.add_argument("--" + mode, action="store_true")
     parser.add_argument(
         "--comparison",
-        choices=("metrics", "references", "bound", "network", "tail"),
+        choices=("metrics", "references", "bound", *NETWORK_VARIANTS),
         default="metrics",
     )
     parser.add_argument("--bound-count", type=int, choices=(10, 20), default=10)
@@ -545,6 +558,7 @@ def main():
         "bound": replace(BOUND_COMPARISON, count=args.bound_count),
         "network": NETWORK_COMPARISON,
         "tail": TAIL_COMPARISON,
+        "guarded": GUARDED_COMPARISON,
     }[args.comparison]
     directory = root / comparison.directory
     try:

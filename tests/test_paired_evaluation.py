@@ -5,7 +5,7 @@ import pytest
 from rca_agent import paired_evaluation as paired
 from rca_agent import pilot_recovery as recovery
 from rca_agent.campaign_budget import CampaignBudgetExceeded, campaign_totals
-from rca_agent.multi_evidence import TAIL_SELECTION
+from rca_agent.multi_evidence import GUARDED_TAIL_SELECTION, TAIL_SELECTION
 from rca_agent.pilot_errors import Blocked
 
 
@@ -140,3 +140,14 @@ def test_paired_recovery_remains_one_shot(tmp_path):
     (tmp_path / "recovery").mkdir()
     with pytest.raises(ValueError, match="already claimed"):
         paired.recover_unsent_last(tmp_path, tmp_path, paired.REFERENCE_COMPARISON)
+
+
+def test_guarded_replication_excludes_all_prior_train_ticket_cases():
+    design = paired.GUARDED_COMPARISON
+    case = {"case_id": "case"}
+    variant = paired.case_variant(case, "guarded", design)
+    assert variant["network_selection"] == GUARDED_TAIL_SELECTION
+    assert paired.case_variant(case, "current", design) == {**variant, "network_selection": False}
+    assert design.prior_sources == 30
+    profile, _ = paired.profile_for(paired.ev.ROOT, design)
+    assert profile.case_budget.max_cost_usd * 2 * design.count == Decimal("1.00")

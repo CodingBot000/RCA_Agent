@@ -24,6 +24,7 @@ from rca_agent.graph import (
 )
 from rca_agent.holdout import (
     BOUND_HOLDOUT,
+    GUARDED_HOLDOUT,
     NETWORK_HOLDOUT,
     NEW_HOLDOUT,
     PAIRED_HOLDOUT,
@@ -133,6 +134,7 @@ def blind_source(root, scope):
             "bound-paired": BOUND_HOLDOUT / "blind",
             "network-paired": NETWORK_HOLDOUT / "blind",
             "tail-paired": TAIL_HOLDOUT / "blind",
+            "guarded-tail-paired": GUARDED_HOLDOUT / "blind",
             "development": DEV,
             "development-recheck": DEV,
             "reference-development": DEV,

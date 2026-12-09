@@ -16,6 +16,8 @@ SIGNALS = ("metrics", "logs", "traces")
 METRICS_PER_SERVICE = 3
 MIN_LATENCY_RATIO = 1.3
 TAIL_SELECTION = "p99"
+GUARDED_TAIL_SELECTION = "p99-guarded"
+TAIL_SELECTIONS = (TAIL_SELECTION, GUARDED_TAIL_SELECTION)
 
 
 class EvidenceViolation(ValueError):
@@ -112,11 +114,11 @@ def _trace_latency_signals(case, context, boundary, services, *, tail=False):
         for item in groups.to_pylist():
             counts[item["service"], item["after"]][item["bucket"]] += item["bucket_count"]
 
-    def tail_bucket(histogram):
+    def tail_bucket(histogram, percentile):
         total = sum(histogram.values())
-        if total < (200 if tail else 20):
+        if total < (200 if percentile == 99 else 20):
             return None
-        index = ((99 if tail else 90) * (total - 1)) // 100
+        index = (percentile * (total - 1)) // 100
         for bucket, count in sorted(histogram.items()):
             if index < count:
                 return bucket
@@ -125,15 +127,23 @@ def _trace_latency_signals(case, context, boundary, services, *, tail=False):
 
     signals = {}
     for service in services:
-        before = tail_bucket(counts[service, False])
-        after = tail_bucket(counts[service, True])
+        percentile = 99 if tail else 90
+        before = tail_bucket(counts[service, False], percentile)
+        after = tail_bucket(counts[service, True], percentile)
         if before is not None and after is not None:
             ratio = 1.1 ** (after - before)
-            signals[service] = (ratio, 1.1**after - 1.1**before if tail else ratio)
+            p90 = ratio
+            if tail:
+                p90_before = tail_bucket(counts[service, False], 90)
+                p90_after = tail_bucket(counts[service, True], 90)
+                p90 = 1.1 ** (p90_after - p90_before)
+            signals[service] = (ratio, 1.1**after - 1.1**before if tail else ratio, p90)
     return signals
 
 
-def _network_shortlist(case, context, boundary, groups, chosen, times, table, *, tail=False):
+def _network_shortlist(
+    case, context, boundary, groups, chosen, times, table, *, tail=False, guard=False
+):
     if len(chosen) < 2 or len(groups) <= len(chosen):
         return chosen
     trace = _trace_latency_signals(case, context, boundary, groups, tail=tail)
@@ -161,6 +171,15 @@ def _network_shortlist(case, context, boundary, groups, chosen, times, table, *,
     _, _, service = min(signals)
     if service in chosen:
         return chosen
+    if guard:
+        current = trace.get(next(reversed(chosen)))
+        challenger = trace.get(service)
+        if (
+            current
+            and current[2] >= MIN_LATENCY_RATIO
+            and (challenger is None or current[2] > challenger[2])
+        ):
+            return chosen
     # Only extend the weakest slot, then prefer evidence for the observed network shift.
     group = sorted(
         groups[service],
@@ -212,7 +231,8 @@ def _select_metrics(case, context, limit, width, *, network_selection=False):
             chosen,
             times,
             table,
-            tail=network_selection == TAIL_SELECTION,
+            tail=network_selection in TAIL_SELECTIONS,
+            guard=network_selection == GUARDED_TAIL_SELECTION,
         )
     return list(chosen.values())
 
@@ -290,7 +310,7 @@ def _group_rows(groups, rows):
 
 def build_bundle(case, context, max_records, *, expanded=False, network_selection=False):
     limit = min(max_records, MAX_CANDIDATES)
-    if type(network_selection) is not bool and network_selection != TAIL_SELECTION:
+    if type(network_selection) is not bool and network_selection not in TAIL_SELECTIONS:
         raise ValueError("invalid service candidate selection")
     if network_selection and not expanded:
         raise ValueError("network selection requires expanded metrics")

@@ -19,6 +19,7 @@ from rca_agent.local_pilot import ROOT, digest, private_read
 from rca_agent.phase1 import AIOPS_CASE_ID_PATTERN, load_task, validate_blind
 
 AIOPS_HOLDOUT = Path("phase1-data/aiops2025-v1")
+ADAPTIVE_HOLDOUT = Path("phase1-data/aiops2025-adaptive-v1")
 AIOPS_REVISION = "2d0de04d966ae585c93601c6691348d91905d59c"
 AIOPS_COUNT = 10
 PREFIX_HOLDOUT = Path("phase1-data/aiops2025-prefix-v1")
@@ -204,11 +205,12 @@ def score_localization(holdout, directory, plan, outcomes, *, prefixed=False, du
             artifact_path = directory / outcome["artifact"]
             case = holdout / ("blind-prefixed" if prefixed else "blind") / case_id
             files = cases[case_id]["prefixed_files" if prefixed else "files"]
-            if duration_arm is not None:
+            selected_arm = duration_arm or cases[case_id].get("duration_arm")
+            if selected_arm is not None:
                 from rca_agent.aiops2025_duration import case_root
 
-                case = case_root(holdout, duration_arm) / case_id
-                files = cases[case_id]["duration_files"][duration_arm]
+                case = case_root(holdout, selected_arm) / case_id
+                files = cases[case_id]["duration_files"][selected_arm]
             if (
                 digest(artifact_path) != outcome["artifact_digest"]
                 or digest(case / "task.json") != files["task.json"]
@@ -264,7 +266,7 @@ def score_localization(holdout, directory, plan, outcomes, *, prefixed=False, du
                     and row["service_rank"] <= 3
                     for row in result
                 )
-                for fault in FAULTS
+                for fault in dict.fromkeys((*FAULTS, *(row["fault"] for row in result)))
             },
         },
     }

@@ -125,9 +125,10 @@ def validate_duration_pair(shorter, longest, seconds):
             raise InsufficientDurationData("not enough baseline metric samples")
 
 
-def export_arms(stage, case, key, metrics, signals):
+def export_arms(stage, case, key, metrics, signals, *, windows=None):
+    windows = DURATION_WINDOWS if windows is None else windows
     answers = []
-    for arm, seconds in DURATION_WINDOWS.items():
+    for arm, seconds in windows.items():
         start = case["start"] - seconds
         cropped = {
             kind: [
@@ -147,7 +148,7 @@ def export_arms(stage, case, key, metrics, signals):
         )
     if any(answer != answers[0] for answer in answers):
         raise ValueError("duration changes endpoint aliases")
-    for arm, seconds in DURATION_WINDOWS.items():
+    for arm, seconds in windows.items():
         validate_duration_pair(stage / arm / case["id"], stage / "ten" / case["id"], seconds)
     return answers[0]
 

@@ -29,7 +29,13 @@ from rca_agent.ipc_protocol import IPCError, ReplayCache, validate_request, vali
 from rca_agent.ipc_runner import ExecutionCounters, FrameReader, FrameWriter, IPCConfig
 from rca_agent.llm_reasoner import _parse_json, resolve_reference_response
 from rca_agent.model_broker import Budget, Pricing
-from rca_agent.multi_evidence import SIGNALS, build_bundle, bundle_arguments, uses_claim_references
+from rca_agent.multi_evidence import (
+    SIGNALS,
+    TAIL_SELECTION,
+    build_bundle,
+    bundle_arguments,
+    uses_claim_references,
+)
 from rca_agent.telemetry import EvidenceRegistry, TelemetryTools
 
 IMAGE = "rca-offline:phase4b3b"
@@ -399,7 +405,7 @@ def run_session(
         expanded_metrics = evaluation_case.get("expanded_metrics") is True
         reference_claims = evaluation_case.get("reference_claims", False)
         network_selection = evaluation_case.get("network_selection", False)
-        if type(network_selection) is not bool or (
+        if (type(network_selection) is not bool and network_selection != TAIL_SELECTION) or (
             network_selection and reference_claims != "bound"
         ):
             raise ValueError("network selection requires bound claims")

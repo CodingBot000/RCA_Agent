@@ -15,6 +15,7 @@ MAX_CANDIDATES = 3
 SIGNALS = ("metrics", "logs", "traces")
 METRICS_PER_SERVICE = 3
 MIN_LATENCY_RATIO = 1.3
+TAIL_SELECTION = "p99"
 
 
 class EvidenceViolation(ValueError):
@@ -72,7 +73,7 @@ def _network_metric_change(times, values, context, boundary):
     return _percentile_90(before), _percentile_90(after)
 
 
-def _trace_latency_ratios(case, context, boundary, services):
+def _trace_latency_signals(case, context, boundary, services, *, tail=False):
     path = case / "traces.parquet"
     if path.is_symlink():
         raise ValueError("unsafe traces input")
@@ -113,28 +114,29 @@ def _trace_latency_ratios(case, context, boundary, services):
 
     def tail_bucket(histogram):
         total = sum(histogram.values())
-        if total < 20:
+        if total < (200 if tail else 20):
             return None
-        index = (9 * (total - 1)) // 10
+        index = ((99 if tail else 90) * (total - 1)) // 100
         for bucket, count in sorted(histogram.items()):
             if index < count:
                 return bucket
             index -= count
         raise ValueError("invalid trace histogram")
 
-    ratios = {}
+    signals = {}
     for service in services:
         before = tail_bucket(counts[service, False])
         after = tail_bucket(counts[service, True])
         if before is not None and after is not None:
-            ratios[service] = 1.1 ** (after - before)
-    return ratios
+            ratio = 1.1 ** (after - before)
+            signals[service] = (ratio, 1.1**after - 1.1**before if tail else ratio)
+    return signals
 
 
-def _network_shortlist(case, context, boundary, groups, chosen, times, table):
+def _network_shortlist(case, context, boundary, groups, chosen, times, table, *, tail=False):
     if len(chosen) < 2 or len(groups) <= len(chosen):
         return chosen
-    ratios = _trace_latency_ratios(case, context, boundary, groups)
+    trace = _trace_latency_signals(case, context, boundary, groups, tail=tail)
     signals = []
     for service in groups:
         error = service + "_error"
@@ -145,10 +147,10 @@ def _network_shortlist(case, context, boundary, groups, chosen, times, table):
                 times, table[error].to_pylist(), context, boundary
             )
             corroborated = after > before
-        trace_ratio = ratios.get(service)
-        if trace_ratio is not None and trace_ratio >= MIN_LATENCY_RATIO:
-            signals.append((0, -trace_ratio * (1.25 if corroborated else 1), service))
-        elif trace_ratio is None and corroborated and latency in table.column_names:
+        trace_signal = trace.get(service)
+        if trace_signal is not None and trace_signal[0] >= MIN_LATENCY_RATIO:
+            signals.append((0, -trace_signal[1] * (1.25 if corroborated else 1), service))
+        elif trace_signal is None and corroborated and latency in table.column_names:
             before, after = _network_metric_change(
                 times, table[latency].to_pylist(), context, boundary
             )
@@ -202,7 +204,16 @@ def _select_metrics(case, context, limit, width, *, network_selection=False):
             group.append({"candidate": name, "service": service, **evidence})
     chosen = {name: group[:width] for name, group in list(ranked.items())[:limit]}
     if network_selection:
-        chosen = _network_shortlist(case, context, boundary, ranked, chosen, times, table)
+        chosen = _network_shortlist(
+            case,
+            context,
+            boundary,
+            ranked,
+            chosen,
+            times,
+            table,
+            tail=network_selection == TAIL_SELECTION,
+        )
     return list(chosen.values())
 
 
@@ -279,6 +290,8 @@ def _group_rows(groups, rows):
 
 def build_bundle(case, context, max_records, *, expanded=False, network_selection=False):
     limit = min(max_records, MAX_CANDIDATES)
+    if type(network_selection) is not bool and network_selection != TAIL_SELECTION:
+        raise ValueError("invalid service candidate selection")
     if network_selection and not expanded:
         raise ValueError("network selection requires expanded metrics")
     width = METRICS_PER_SERVICE if expanded else 1

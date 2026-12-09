@@ -205,7 +205,7 @@ def run_agent(
     multi_review: bool = False,
     expanded_metrics: bool = False,
     reference_claims: bool | str = False,
-    network_selection: bool = False,
+    network_selection: bool | str = False,
 ) -> dict[str, Any]:
     """No network/model calls; reasoning and tools are supplied by the caller."""
     if (

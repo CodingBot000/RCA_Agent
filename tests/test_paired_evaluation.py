@@ -4,6 +4,8 @@ import pytest
 
 from rca_agent import paired_evaluation as paired
 from rca_agent import pilot_recovery as recovery
+from rca_agent.campaign_budget import CampaignBudgetExceeded, campaign_totals
+from rca_agent.multi_evidence import TAIL_SELECTION
 from rca_agent.pilot_errors import Blocked
 
 
@@ -51,6 +53,33 @@ def test_network_pair_only_changes_candidate_selection():
     profile, _ = paired.profile_for(paired.ev.ROOT, design)
     assert (profile.case_budget.max_calls, profile.case_budget.max_tool_calls) == (1, 3)
     assert profile.case_budget.max_cost_usd * 2 * design.count == Decimal("0.50")
+
+
+def test_tail_pair_keeps_bound_claims_and_same_budget():
+    design = paired.TAIL_COMPARISON
+    case = {"case_id": "case"}
+    tail = paired.case_variant(case, "tail", design)
+    assert tail["network_selection"] == TAIL_SELECTION
+    assert tail["reference_claims"] == "bound"
+    assert paired.case_variant(case, "current", design) == {**tail, "network_selection": False}
+    assert design.prior_sources == 20
+
+
+def test_campaign_budget_retains_unsettled_reservations_and_blocks_before_dispatch():
+    completed = {
+        "model": "gpt-6-luna",
+        "input_count": 10000,
+        "max_output": 1000,
+        "state": "COMPLETED",
+        "usage": '{"input_tokens":1000,"output_tokens":100,"cost_usd":"9.49"}',
+    }
+    unsettled = {**completed, "state": "MANUAL_REVIEW", "usage": None}
+    rows = [completed, unsettled]
+    receipt = campaign_totals(rows, Decimal(".50"))
+    assert Decimal(receipt["unknown_cost_reserved_usd"]) == Decimal("0.00575")
+    assert Decimal(receipt["total_at_risk_usd"]) == Decimal("9.99575")
+    with pytest.raises(CampaignBudgetExceeded):
+        campaign_totals(rows, Decimal(".51"))
 
 
 def test_paired_scores_classify_each_case_in_the_same_sample():

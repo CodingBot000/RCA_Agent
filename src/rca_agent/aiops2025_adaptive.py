@@ -225,8 +225,11 @@ def prepare(root):
                 try:
                     answer = export_arms(candidate, case, key, metrics, data, windows=WINDOWS)
                     bundles = {arm: metric_bundle(candidate / arm, cid) for arm in WINDOWS}
-                except InsufficientDurationData:
-                    if cid in dev_ids:
+                except ValueError as error:
+                    if cid in dev_ids or (
+                        not isinstance(error, InsufficientDurationData)
+                        and str(error) != "missing approved AIOps2025 signals"
+                    ):
                         raise
                     skipped += 1
                     continue

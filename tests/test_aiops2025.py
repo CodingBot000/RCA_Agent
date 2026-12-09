@@ -74,20 +74,26 @@ def test_blind_export_removes_original_identifiers_and_rejects_raw_logs(tmp_path
         ]
         for service in ("frontend", "backend", "cache")
     }
+    metrics["aux"] = metrics["frontend"][:2]
     log = tmp_path / "log.parquet"
     pq.write_table(
         pa.table(
             {
-                "@timestamp": [datetime.fromtimestamp(start + 1, UTC).isoformat()],
-                "k8_pod": ["frontend-example"],
-                "message": ["ERROR sample token never to be emitted"],
+                "@timestamp": [datetime.fromtimestamp(start + 1, UTC).isoformat()] * 2,
+                "k8_pod": ["frontend-example", "aux-example"],
+                "message": ["ERROR sample token never to be emitted", "auxiliary observation"],
             }
         ),
         log,
     )
     signals = {
         "logs": [select_signals(pq.ParquetFile(log), case, "logs")],
-        "traces": [[(start * 1_000_000, start * 1000, 50, "original/route?secret", "frontend")]],
+        "traces": [
+            [
+                (start * 1_000_000, start * 1000, 50, "original/route?secret", "frontend"),
+                (start * 1_000_000, start * 1000, 50, "auxiliary", "aux"),
+            ]
+        ],
     }
     blind = tmp_path / "blind"
     blind.mkdir()

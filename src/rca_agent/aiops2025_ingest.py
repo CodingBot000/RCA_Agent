@@ -195,8 +195,11 @@ def export_case(destination, case, key, metrics, signals):
                     column[second] = float(number)
             if sum(t >= case.get("query_start", case["start"]) for t in column) >= 5:
                 values[alias + "_" + canonical] = column
-    if len({name.split("_")[0] for name in values}) < 3:
+    approved = {name.split("_", 1)[0] for name in values}
+    if len(approved) < 3:
         raise ValueError("insufficient eligible APM services")
+    # A signal for a service with no eligible metric would expose an unapproved identifier.
+    aliases = {service: alias for service, alias in aliases.items() if alias in approved}
     ticks = sorted({second for column in values.values() for second in column})
     if len(ticks) < 8:
         raise ValueError("insufficient APM time points")

@@ -175,7 +175,7 @@ def validate_prefix_pair(zero, three):
     return True
 
 
-def score_localization(holdout, directory, plan, outcomes, *, prefixed=False):
+def score_localization(holdout, directory, plan, outcomes, *, prefixed=False, duration_arm=None):
     receipt_path = holdout / "receipt.json"
     if outcomes["status"] != "COMPLETE" or digest(receipt_path) != plan["holdout_receipt"]:
         raise ValueError("AIOps2025 comparison is not sealed")
@@ -204,6 +204,11 @@ def score_localization(holdout, directory, plan, outcomes, *, prefixed=False):
             artifact_path = directory / outcome["artifact"]
             case = holdout / ("blind-prefixed" if prefixed else "blind") / case_id
             files = cases[case_id]["prefixed_files" if prefixed else "files"]
+            if duration_arm is not None:
+                from rca_agent.aiops2025_duration import case_root
+
+                case = case_root(holdout, duration_arm) / case_id
+                files = cases[case_id]["duration_files"][duration_arm]
             if (
                 digest(artifact_path) != outcome["artifact_digest"]
                 or digest(case / "task.json") != files["task.json"]

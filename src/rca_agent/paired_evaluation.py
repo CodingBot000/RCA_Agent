@@ -1,4 +1,4 @@
-"""Run two bounded variants on the same newly blinded cases."""
+"""Run bounded variants on the same newly blinded cases."""
 
 import argparse
 import json
@@ -8,6 +8,7 @@ import time
 from collections import Counter
 from dataclasses import dataclass, replace
 from decimal import Decimal
+from itertools import combinations
 from pathlib import Path
 
 from rca_agent import evaluation as ev
@@ -25,6 +26,13 @@ from rca_agent.aiops2025 import (
     validate_aiops_blind,
     validate_evaluator_storage,
     validate_prefix_pair,
+)
+from rca_agent.aiops2025_duration import (
+    DURATION_CALIBRATION,
+    DURATION_HOLDOUT,
+    DURATION_WINDOWS,
+    case_root,
+    validate_duration_pair,
 )
 from rca_agent.campaign_budget import audit_campaign
 from rca_agent.docker_integration import blind_file_hashes, run_session, source_hash
@@ -61,7 +69,7 @@ class Comparison:
     holdout: Path
     directory: Path
     scope: str
-    arms: tuple[str, str]
+    arms: tuple[str, ...]
     count: int
     prior_sources: int
     dataset: str = "RE2-OB"
@@ -158,6 +166,22 @@ PREFIX_REPLICATION = replace(
     scope="aiops2025-prefix-replication",
 )
 PREFIX_STUDIES = {PREFIX_COMPARISON: PREFIX_DAYS, PREFIX_REPLICATION: PREFIX_REPLICATION_DAYS}
+DURATION_COMPARISON = Comparison(
+    "aiops2025-duration",
+    DURATION_HOLDOUT,
+    Path("pilot-private-results/paired-aiops2025-duration-v1"),
+    "aiops2025-duration",
+    tuple(DURATION_WINDOWS),
+    AIOPS_COUNT,
+    32,
+    "AIOps2025",
+)
+
+
+def duration_study(comparison):
+    return comparison.name == DURATION_COMPARISON.name
+
+
 NETWORK_VARIANTS = {
     "aiops2025": OPERATION_SELECTION,
     "operation": OPERATION_SELECTION,
@@ -168,14 +192,18 @@ NETWORK_VARIANTS = {
 
 
 def variants(ordinal, comparison=METRIC_COMPARISON):
+    if duration_study(comparison):
+        shift = (ordinal - 1) % len(comparison.arms)
+        return comparison.arms[shift:] + comparison.arms[:shift]
     return comparison.arms if ordinal % 2 else comparison.arms[::-1]
 
 
 def profile_for(root, comparison=METRIC_COMPARISON):
     profile, settings = ev.runtime_profile(root, "holdout")
-    budget = replace(profile.case_budget, max_cost_usd=ARM_COST)
+    arm_cost = Decimal("0.0166") if duration_study(comparison) else ARM_COST
+    budget = replace(profile.case_budget, max_cost_usd=arm_cost)
     if (
-        len(comparison.arms) * budget.max_cost_usd != ev.CASE_COST
+        len(comparison.arms) * budget.max_cost_usd > ev.CASE_COST
         or not 1 <= comparison.count <= ev.COUNT
         or comparison.count * len(comparison.arms) * budget.max_cost_usd > ev.TOTAL_COST
     ):
@@ -194,6 +222,7 @@ def describe(root, comparison=METRIC_COMPARISON):
         or receipt["excluded_prior_sources"] < comparison.prior_sources
         or receipt.get("dataset", "RE2-OB") != comparison.dataset
         or (comparison == OPERATION_COMPARISON and receipt.get("operation_focus") is not True)
+        or (duration_study(comparison) and receipt.get("windows") != DURATION_WINDOWS)
         or (
             comparison in PREFIX_STUDIES
             and (
@@ -212,7 +241,15 @@ def describe(root, comparison=METRIC_COMPARISON):
     ):
         raise ValueError("paired holdout receipt invalid")
     blind = holdout / "blind"
-    if comparison.dataset == "AIOps2025":
+    if duration_study(comparison):
+        blind = case_root(holdout, "three")
+        ids = {item.name for item in blind.iterdir()}
+        for arm, seconds in DURATION_WINDOWS.items():
+            path = case_root(holdout, arm)
+            validate_aiops_blind(path, comparison.count, prefix_seconds=seconds)
+            if {item.name for item in path.iterdir()} != ids:
+                raise ValueError("duration study case inventory differs")
+    elif comparison.dataset == "AIOps2025":
         validate_aiops_blind(blind, comparison.count)
     else:
         validate_blind(blind, count=comparison.count)
@@ -246,6 +283,12 @@ def describe(root, comparison=METRIC_COMPARISON):
             if any(expanded[signal][:2] != enhanced[signal][:2] for signal in expanded):
                 raise ValueError("network selection changed protected candidates")
         additional = {}
+        if duration_study(comparison):
+            additional["duration_files"] = describe_duration_case(
+                holdout,
+                case.name,
+                profile.observation_limits.max_records,
+            )
         if comparison in PREFIX_STUDIES:
             variant = prefixed / case.name
             validate_prefix_pair(case, variant)
@@ -281,16 +324,44 @@ def describe(root, comparison=METRIC_COMPARISON):
         "lock_digest": ev.digest(root / "uv.lock"),
         "model": profile.model,
         "holdout_receipt": ev.digest(holdout / "receipt.json"),
-        "arm_cost_usd": str(ARM_COST),
+        "arm_cost_usd": str(profile.case_budget.max_cost_usd),
         "total_cost_usd": str(ev.TOTAL_COST),
-        "planned_reservation_usd": str(ev.CASE_COST * comparison.count),
+        "planned_reservation_usd": str(
+            profile.case_budget.max_cost_usd * len(comparison.arms) * comparison.count
+            if duration_study(comparison)
+            else ev.CASE_COST * comparison.count
+        ),
         "cases": cases,
     }
+
+
+def describe_duration_case(holdout, case_id, max_records, *, calibration=False):
+    full = case_root(holdout, "ten", calibration=calibration) / case_id
+    frozen = {}
+    for arm, seconds in DURATION_WINDOWS.items():
+        root = case_root(holdout, arm, calibration=calibration)
+        case = root / case_id
+        validate_duration_pair(case, full, seconds)
+        tools = TelemetryTools(root, case_id, EvidenceRegistry(case_id))
+        context = CaseContext.from_tools(tools)
+        bundle = build_bundle(case, context, max_records, expanded=True, baseline_end=OFFSET)
+        if len(bundle["metrics"]) != 3 or any(row["anchor"] < OFFSET for row in bundle["metrics"]):
+            raise ValueError("invalid duration diagnostics")
+        frozen[arm] = blind_file_hashes(case)
+    return frozen
 
 
 def case_variant(case, arm, comparison=METRIC_COMPARISON):
     if arm not in comparison.arms:
         raise ValueError("unexpected comparison arm")
+    if duration_study(comparison):
+        return {
+            **case,
+            "files": case["duration_files"][arm],
+            "baseline_end": OFFSET,
+            "expanded_metrics": True,
+            "reference_claims": "bound",
+        }
     if comparison == REFERENCE_COMPARISON:
         return {**case, "expanded_metrics": True, "reference_claims": arm == "reference"}
     if comparison in PREFIX_STUDIES:
@@ -339,7 +410,40 @@ def prefix_arm_path(path, arm, comparison):
     )
 
 
+def mock_duration(root, directory, description, comparison):
+    holdout = root / comparison.holdout
+    cap = description["cases"][0]["output_tokens"]
+    calibration_ids = {
+        path.name for path in case_root(holdout, "three", calibration=True).iterdir()
+    }
+    for arm, seconds in DURATION_WINDOWS.items():
+        calibration = case_root(holdout, arm, calibration=True)
+        validate_aiops_blind(calibration, DURATION_CALIBRATION, prefix_seconds=seconds)
+        if {path.name for path in calibration.iterdir()} != calibration_ids:
+            raise ValueError("duration calibration case inventory differs")
+    for cid in sorted(calibration_ids):
+        dev = {
+            "case_id": cid,
+            "output_tokens": cap,
+            "multi_review": True,
+            "duration_files": describe_duration_case(holdout, cid, 5, calibration=True),
+        }
+        for arm in comparison.arms:
+            mock_one(case_root(holdout, arm, calibration=True), dev, arm, comparison)
+    for ordinal, case in enumerate(description["cases"], 1):
+        for arm in variants(ordinal, comparison):
+            mock_one(case_root(holdout, arm), case, arm, comparison)
+        print(json.dumps({"mock_pairs_complete": ordinal}), flush=True)
+    ev.private_create(
+        ev.mock_receipt(directory, description),
+        {"development": DURATION_CALIBRATION * len(comparison.arms), "pairs": comparison.count},
+    )
+
+
 def mock_batch(root, directory, description, comparison=METRIC_COMPARISON):
+    if duration_study(comparison):
+        mock_duration(root, directory, description, comparison)
+        return
     cap = description["cases"][0]["output_tokens"]
     if comparison.dataset == "AIOps2025":
         calibration = root / comparison.holdout / "calibration"
@@ -380,7 +484,7 @@ def mock_batch(root, directory, description, comparison=METRIC_COMPARISON):
 
 def preflight(root, directory, description, comparison=METRIC_COMPARISON):
     if ev.private_read(ev.mock_receipt(directory, description)) != {
-        "development": 4 if comparison.dataset == "AIOps2025" else 2,
+        "development": 2 * len(comparison.arms) if comparison.dataset == "AIOps2025" else 2,
         "pairs": comparison.count,
     }:
         raise ValueError("paired mock rehearsal incomplete")
@@ -413,6 +517,14 @@ def prepare_live(root, directory, comparison=METRIC_COMPARISON):
         "cases": comparison.count,
         "model_requests": len(comparison.arms) * comparison.count,
     }
+
+
+def live_scope(comparison, arm):
+    if duration_study(comparison):
+        return comparison.scope + "-" + arm
+    if comparison in PREFIX_STUDIES and arm == "three":
+        return comparison.scope + "-extended"
+    return comparison.scope
 
 
 def run_live(root, directory, plan, comparison=METRIC_COMPARISON):
@@ -452,9 +564,7 @@ def run_live(root, directory, plan, comparison=METRIC_COMPARISON):
                     settings,
                     plan["docker"],
                     retained,
-                    comparison.scope + "-extended"
-                    if comparison in PREFIX_STUDIES and arm == "three"
-                    else comparison.scope,
+                    live_scope(comparison, arm),
                 )
                 outcome = ev.settle_case(arm_dir, case_dir, claim, profile, plan["docker"], result)
                 retained.append(claim["volume"])
@@ -667,6 +777,7 @@ def score(root, directory, comparison=METRIC_COMPARISON):
                     plan,
                     outcomes[arm],
                     prefixed=comparison in PREFIX_STUDIES and arm == "three",
+                    duration_arm=arm if duration_study(comparison) else None,
                 ),
             )
         elif not (arm_dir / "score.json").exists():
@@ -686,15 +797,16 @@ def score(root, directory, comparison=METRIC_COMPARISON):
             "rank_count_histogram": dict(Counter(len(row["top5"]) for row in scored["cases"])),
         }
         rows[arm] = scored["cases"]
-    current, expanded = comparison.arms
+    axes = ("service",) if comparison.dataset == "AIOps2025" else ("service", "indicator")
+    pairs = {
+        f"{first}_vs_{second}": paired_hits(
+            rows[first], rows[second], arms=(first, second), axes=axes
+        )
+        for first, second in combinations(comparison.arms, 2)
+    }
     aggregate = {
         "variants": summary,
-        "paired": paired_hits(
-            rows[current],
-            rows[expanded],
-            arms=comparison.arms,
-            axes=("service",) if comparison.dataset == "AIOps2025" else ("service", "indicator"),
-        ),
+        "paired": pairs if duration_study(comparison) else next(iter(pairs.values())),
     }
     ev.private_create(directory / "aggregate-score.json", aggregate)
     return aggregate
@@ -711,6 +823,7 @@ def main():
             "metrics",
             "references",
             "bound",
+            DURATION_COMPARISON.name,
             *(p.name for p in PREFIX_STUDIES),
             *NETWORK_VARIANTS,
         ),
@@ -729,9 +842,15 @@ def main():
         "operation": OPERATION_COMPARISON,
         "aiops2025": AIOPS_COMPARISON,
         **{p.name: p for p in PREFIX_STUDIES},
+        DURATION_COMPARISON.name: DURATION_COMPARISON,
     }[args.comparison]
     directory = root / comparison.directory
     try:
+        if duration_study(comparison):
+            count = ev.private_read(root / comparison.holdout / "receipt.json")["case_count"]
+            if type(count) is not int or count not in (8, 10):
+                raise ValueError("invalid duration sample size")
+            comparison = replace(comparison, count=count)
         ev.private_directory(root / "pilot-private-results")
         ev.private_directory(directory)
         with ev.owner_lock(root / ev.STORAGE):

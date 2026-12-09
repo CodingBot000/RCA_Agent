@@ -219,3 +219,34 @@ def test_prefix_replication_preserves_arm_settings_and_uses_disjoint_dates(tmp_p
         blind_source(tmp_path, newer.scope + "-extended")
         == tmp_path / newer.holdout / "blind-prefixed"
     )
+
+
+def test_duration_arms_rotate_and_keep_budget_and_boundary(tmp_path):
+    from decimal import Decimal
+
+    from rca_agent.evaluation import blind_source
+    from rca_agent.local_pilot import ROOT
+    from rca_agent.paired_evaluation import (
+        DURATION_COMPARISON,
+        case_variant,
+        live_scope,
+        profile_for,
+        variants,
+    )
+
+    comparison = DURATION_COMPARISON
+    assert [variants(i, comparison)[0] for i in range(1, 4)] == list(comparison.arms)
+    profile, _ = profile_for(ROOT, comparison)
+    assert profile.case_budget.max_cost_usd * len(comparison.arms) <= Decimal("0.05")
+    case = {
+        "case_id": "case",
+        "duration_files": {arm: {"task.json": arm} for arm in comparison.arms},
+    }
+    for arm in comparison.arms:
+        variant = case_variant(case, arm, comparison)
+        assert variant["baseline_end"] == OFFSET and variant["reference_claims"] == "bound"
+        assert variant["files"] == case["duration_files"][arm]
+        assert (
+            blind_source(tmp_path, live_scope(comparison, arm))
+            == tmp_path / comparison.holdout / f"blind-{arm}"
+        )

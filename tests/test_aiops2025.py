@@ -186,3 +186,36 @@ def test_three_minute_reference_keeps_the_query_window_and_anchors(tmp_path):
     assert all(row.get("message") != "warning event" for row in bundle["logs"])
     with pytest.raises(ValueError, match="reference end"):
         build_bundle(tools.case, ctx, 5, expanded=True, baseline_end=OFFSET - 180)
+
+
+def test_prefix_replication_preserves_arm_settings_and_uses_disjoint_dates(tmp_path):
+    from rca_agent.aiops2025 import CALIBRATION_DAY, HOLDOUT_DAYS
+    from rca_agent.evaluation import blind_source
+    from rca_agent.paired_evaluation import (
+        PREFIX_COMPARISON,
+        PREFIX_REPLICATION,
+        PREFIX_STUDIES,
+        case_variant,
+        profile_for,
+    )
+
+    before, newer = PREFIX_COMPARISON, PREFIX_REPLICATION
+    earlier_dates = set(HOLDOUT_DAYS) | set(PREFIX_STUDIES[before]) | {CALIBRATION_DAY}
+    assert earlier_dates.isdisjoint(PREFIX_STUDIES[newer])
+    case = {
+        "case_id": "case",
+        "files": {"task.json": "zero"},
+        "prefixed_files": {"task.json": "three"},
+    }
+    assert before.arms == newer.arms == ("zero", "three")
+    assert all(
+        case_variant(case, arm, before) == case_variant(case, arm, newer) for arm in newer.arms
+    )
+    from rca_agent.local_pilot import ROOT
+
+    assert profile_for(ROOT, before) == profile_for(ROOT, newer)
+    assert blind_source(tmp_path, newer.scope) == tmp_path / newer.holdout / "blind"
+    assert (
+        blind_source(tmp_path, newer.scope + "-extended")
+        == tmp_path / newer.holdout / "blind-prefixed"
+    )

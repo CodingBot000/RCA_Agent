@@ -25,6 +25,7 @@ from rca_agent.aiops2025 import (
     METADATA,
     OFFSET,
     PREFIX_DAYS,
+    PREFIX_REPLICATION_DAYS,
     PREFIX_SECONDS,
     case_alias,
     select_cases,
@@ -269,7 +270,10 @@ def export_case(destination, case, key, metrics, signals):
     }
 
 
-def prepare_aiops(root, *, prefix=False):
+def prepare_aiops(root, *, prefix=False, replication=False):
+    if replication and not prefix:
+        raise ValueError("replication requires a prefix comparison")
+    study_days = PREFIX_REPLICATION_DAYS if replication else PREFIX_DAYS if prefix else HOLDOUT_DAYS
     private = root / "private"
     if root.is_symlink() or private.is_symlink():
         raise ValueError("unsafe AIOps2025 storage")
@@ -304,9 +308,7 @@ def prepare_aiops(root, *, prefix=False):
     key = read_private_key(key_path)
     inputs = json.loads((upstream / "input.json").read_text())
     labels = [json.loads(row) for row in (upstream / "groundtruth.jsonl").read_text().splitlines()]
-    calibration, holdout = select_cases(
-        inputs, labels, key, holdout_days=PREFIX_DAYS if prefix else HOLDOUT_DAYS
-    )
+    calibration, holdout = select_cases(inputs, labels, key, holdout_days=study_days)
     calibration_ids = {row["id"] for row in calibration}
     days = sorted({row["day"] for row in calibration + holdout})
     with tempfile.TemporaryDirectory(prefix="aiops2025-", dir=root) as temporary:
@@ -417,7 +419,7 @@ def prepare_aiops(root, *, prefix=False):
             "calibration_count": len(calibration),
             "excluded_missing_signals": missing_signals,
             **(
-                {"prefix_seconds": PREFIX_SECONDS, "archive_dates": list(PREFIX_DAYS)}
+                {"prefix_seconds": PREFIX_SECONDS, "archive_dates": list(study_days)}
                 if prefix
                 else {}
             ),

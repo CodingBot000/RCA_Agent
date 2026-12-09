@@ -18,6 +18,8 @@ from rca_agent.aiops2025 import (
     OFFSET,
     PREFIX_DAYS,
     PREFIX_HOLDOUT,
+    PREFIX_REPLICATION_DAYS,
+    PREFIX_REPLICATION_HOLDOUT,
     PREFIX_SECONDS,
     score_localization,
     validate_aiops_blind,
@@ -148,6 +150,14 @@ PREFIX_COMPARISON = Comparison(
     0,
     "AIOps2025",
 )
+PREFIX_REPLICATION = replace(
+    PREFIX_COMPARISON,
+    name="aiops2025-prefix-replication",
+    holdout=PREFIX_REPLICATION_HOLDOUT,
+    directory=Path("pilot-private-results/paired-aiops2025-prefix-v2"),
+    scope="aiops2025-prefix-replication",
+)
+PREFIX_STUDIES = {PREFIX_COMPARISON: PREFIX_DAYS, PREFIX_REPLICATION: PREFIX_REPLICATION_DAYS}
 NETWORK_VARIANTS = {
     "aiops2025": OPERATION_SELECTION,
     "operation": OPERATION_SELECTION,
@@ -185,10 +195,10 @@ def describe(root, comparison=METRIC_COMPARISON):
         or receipt.get("dataset", "RE2-OB") != comparison.dataset
         or (comparison == OPERATION_COMPARISON and receipt.get("operation_focus") is not True)
         or (
-            comparison == PREFIX_COMPARISON
+            comparison in PREFIX_STUDIES
             and (
                 receipt.get("prefix_seconds") != PREFIX_SECONDS
-                or receipt.get("archive_dates") != list(PREFIX_DAYS)
+                or receipt.get("archive_dates") != list(PREFIX_STUDIES[comparison])
             )
         )
         or (
@@ -207,7 +217,7 @@ def describe(root, comparison=METRIC_COMPARISON):
     else:
         validate_blind(blind, count=comparison.count)
     prefixed = holdout / "blind-prefixed"
-    if comparison == PREFIX_COMPARISON:
+    if comparison in PREFIX_STUDIES:
         validate_aiops_blind(prefixed, comparison.count, prefix_seconds=PREFIX_SECONDS)
         if {p.name for p in blind.iterdir()} != {p.name for p in prefixed.iterdir()}:
             raise ValueError("prefix case inventories differ")
@@ -236,7 +246,7 @@ def describe(root, comparison=METRIC_COMPARISON):
             if any(expanded[signal][:2] != enhanced[signal][:2] for signal in expanded):
                 raise ValueError("network selection changed protected candidates")
         additional = {}
-        if comparison == PREFIX_COMPARISON:
+        if comparison in PREFIX_STUDIES:
             variant = prefixed / case.name
             validate_prefix_pair(case, variant)
             variant_tools = TelemetryTools(prefixed, case.name, EvidenceRegistry(case.name))
@@ -283,7 +293,7 @@ def case_variant(case, arm, comparison=METRIC_COMPARISON):
         raise ValueError("unexpected comparison arm")
     if comparison == REFERENCE_COMPARISON:
         return {**case, "expanded_metrics": True, "reference_claims": arm == "reference"}
-    if comparison == PREFIX_COMPARISON:
+    if comparison in PREFIX_STUDIES:
         changes = (
             {"files": case["prefixed_files"], "baseline_end": OFFSET} if arm == "three" else {}
         )
@@ -324,7 +334,7 @@ def mock_one(blind, case, arm, comparison=METRIC_COMPARISON):
 def prefix_arm_path(path, arm, comparison):
     return (
         path.with_name(path.name + "-prefixed")
-        if comparison == PREFIX_COMPARISON and arm == "three"
+        if comparison in PREFIX_STUDIES and arm == "three"
         else path
     )
 
@@ -343,7 +353,7 @@ def mock_batch(root, directory, description, comparison=METRIC_COMPARISON):
         ]
     else:
         development = [(root / ev.DEV, ev.describe(root, "development")["cases"][0])]
-    if comparison == PREFIX_COMPARISON:
+    if comparison in PREFIX_STUDIES:
         extended = calibration.with_name("calibration-prefixed")
         validate_aiops_blind(extended, 2, prefix_seconds=PREFIX_SECONDS)
         for _, dev in development:
@@ -443,7 +453,7 @@ def run_live(root, directory, plan, comparison=METRIC_COMPARISON):
                     plan["docker"],
                     retained,
                     comparison.scope + "-extended"
-                    if comparison == PREFIX_COMPARISON and arm == "three"
+                    if comparison in PREFIX_STUDIES and arm == "three"
                     else comparison.scope,
                 )
                 outcome = ev.settle_case(arm_dir, case_dir, claim, profile, plan["docker"], result)
@@ -656,7 +666,7 @@ def score(root, directory, comparison=METRIC_COMPARISON):
                     arm_dir,
                     plan,
                     outcomes[arm],
-                    prefixed=comparison == PREFIX_COMPARISON and arm == "three",
+                    prefixed=comparison in PREFIX_STUDIES and arm == "three",
                 ),
             )
         elif not (arm_dir / "score.json").exists():
@@ -697,7 +707,13 @@ def main():
         modes.add_argument("--" + mode, action="store_true")
     parser.add_argument(
         "--comparison",
-        choices=("metrics", "references", "bound", "aiops2025-prefix", *NETWORK_VARIANTS),
+        choices=(
+            "metrics",
+            "references",
+            "bound",
+            *(p.name for p in PREFIX_STUDIES),
+            *NETWORK_VARIANTS,
+        ),
         default="metrics",
     )
     parser.add_argument("--bound-count", type=int, choices=(10, 20), default=10)
@@ -712,7 +728,7 @@ def main():
         "guarded": GUARDED_COMPARISON,
         "operation": OPERATION_COMPARISON,
         "aiops2025": AIOPS_COMPARISON,
-        "aiops2025-prefix": PREFIX_COMPARISON,
+        **{p.name: p for p in PREFIX_STUDIES},
     }[args.comparison]
     directory = root / comparison.directory
     try:

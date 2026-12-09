@@ -13,7 +13,7 @@ from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
 
-from rca_agent.aiops2025 import AIOPS_HOLDOUT, PREFIX_HOLDOUT
+from rca_agent.aiops2025 import AIOPS_HOLDOUT, PREFIX_HOLDOUT, PREFIX_REPLICATION_HOLDOUT
 from rca_agent.docker_integration import blind_file_hashes, run_session, source_hash
 from rca_agent.docker_probe import docker
 from rca_agent.evaluation_scoring import score_batch, scoring_inputs, verify_scorer
@@ -141,6 +141,8 @@ def blind_source(root, scope):
             "aiops2025-paired": AIOPS_HOLDOUT / "blind",
             "aiops2025-prefix-paired": PREFIX_HOLDOUT / "blind",
             "aiops2025-prefix-paired-extended": PREFIX_HOLDOUT / "blind-prefixed",
+            "aiops2025-prefix-replication": PREFIX_REPLICATION_HOLDOUT / "blind",
+            "aiops2025-prefix-replication-extended": PREFIX_REPLICATION_HOLDOUT / "blind-prefixed",
             "development": DEV,
             "development-recheck": DEV,
             "reference-development": DEV,

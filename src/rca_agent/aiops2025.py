@@ -24,6 +24,8 @@ AIOPS_COUNT = 10
 PREFIX_HOLDOUT = Path("phase1-data/aiops2025-prefix-v1")
 PREFIX_SECONDS = 180
 PREFIX_DAYS = tuple(f"2025-06-{day}" for day in range(10, 15))
+PREFIX_REPLICATION_HOLDOUT = Path("phase1-data/aiops2025-prefix-v2")
+PREFIX_REPLICATION_DAYS = tuple(f"2025-06-{day}" for day in (17, 19, 20, 21, 27))
 OFFSET = 1_000_000
 LOG_CATEGORIES = {"application event", "warning event", "error event"}
 CALIBRATION_DAY = "2025-06-06"
@@ -282,15 +284,26 @@ def validate_evaluator_storage(holdout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepare", action="store_true", required=True)
-    parser.add_argument("--prefix", action="store_true")
+    study = parser.add_mutually_exclusive_group()
+    study.add_argument("--prefix", action="store_true")
+    study.add_argument("--replicate", action="store_true")
     args = parser.parse_args()
     from rca_agent.aiops2025_ingest import prepare_aiops
 
+    study_root = (
+        PREFIX_REPLICATION_HOLDOUT
+        if args.replicate
+        else PREFIX_HOLDOUT
+        if args.prefix
+        else AIOPS_HOLDOUT
+    )
     try:
         print(
             json.dumps(
                 prepare_aiops(
-                    ROOT / (PREFIX_HOLDOUT if args.prefix else AIOPS_HOLDOUT), prefix=args.prefix
+                    ROOT / study_root,
+                    prefix=args.prefix or args.replicate,
+                    replication=args.replicate,
                 ),
                 sort_keys=True,
             )

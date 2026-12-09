@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from rca_agent import evaluation as ev
+from rca_agent.campaign_budget import audit_campaign
 from rca_agent.docker_integration import blind_file_hashes, run_session, source_hash
 from rca_agent.evaluation_scoring import score_batch, scoring_inputs, verify_scorer
 from rca_agent.graph import CaseContext
@@ -20,8 +21,9 @@ from rca_agent.holdout import (
     PAIRED_HOLDOUT,
     REFERENCE_COUNT,
     REFERENCE_HOLDOUT,
+    TAIL_HOLDOUT,
 )
-from rca_agent.multi_evidence import build_bundle
+from rca_agent.multi_evidence import TAIL_SELECTION, build_bundle
 from rca_agent.phase1 import REVISION, validate_blind
 from rca_agent.pilot_recovery import verify_empty_journal
 from rca_agent.telemetry import EvidenceRegistry, TelemetryTools
@@ -75,6 +77,17 @@ NETWORK_COMPARISON = Comparison(
     "RE2-TT",
 )
 
+TAIL_COMPARISON = Comparison(
+    "tail",
+    TAIL_HOLDOUT,
+    Path("pilot-private-results/paired-tail-selection-v1"),
+    "tail-paired",
+    ("current", "tail"),
+    10,
+    20,
+    "RE2-TT",
+)
+
 
 def variants(ordinal, comparison=METRIC_COMPARISON):
     return comparison.arms if ordinal % 2 else comparison.arms[::-1]
@@ -102,10 +115,10 @@ def describe(root, comparison=METRIC_COMPARISON):
         or receipt["excluded_prior_sources"] < comparison.prior_sources
         or receipt.get("dataset", "RE2-OB") != comparison.dataset
         or (
-            comparison == NETWORK_COMPARISON
+            comparison in (NETWORK_COMPARISON, TAIL_COMPARISON)
             and (
                 receipt.get("network_focus") is not True
-                or receipt.get("excluded_train_ticket_sources") != 10
+                or receipt.get("excluded_train_ticket_sources") != comparison.prior_sources
             )
         )
     ):
@@ -126,13 +139,13 @@ def describe(root, comparison=METRIC_COMPARISON):
             r["candidate"] for r in expanded["metrics"]
         ] or frozen != blind_file_hashes(case):
             raise ValueError("paired primary candidates or input changed")
-        if comparison == NETWORK_COMPARISON:
+        if comparison in (NETWORK_COMPARISON, TAIL_COMPARISON):
             enhanced = build_bundle(
                 case,
                 context,
                 profile.observation_limits.max_records,
                 expanded=True,
-                network_selection=True,
+                network_selection=TAIL_SELECTION if comparison == TAIL_COMPARISON else True,
             )
             if any(expanded[signal][:2] != enhanced[signal][:2] for signal in expanded):
                 raise ValueError("network selection changed protected candidates")
@@ -165,12 +178,12 @@ def case_variant(case, arm, comparison=METRIC_COMPARISON):
         raise ValueError("unexpected comparison arm")
     if comparison == REFERENCE_COMPARISON:
         return {**case, "expanded_metrics": True, "reference_claims": arm == "reference"}
-    if comparison == NETWORK_COMPARISON:
+    if comparison in (NETWORK_COMPARISON, TAIL_COMPARISON):
         return {
             **case,
             "expanded_metrics": True,
             "reference_claims": "bound",
-            "network_selection": arm == "network",
+            "network_selection": TAIL_SELECTION if arm == "tail" else arm == "network",
         }
     if comparison.name == "bound":
         return {
@@ -256,9 +269,14 @@ def run_live(root, directory, plan, comparison=METRIC_COMPARISON):
     if plan["docker"] != ev.docker_snapshot(retained):
         raise ValueError("paired Docker context changed")
     profile, settings = profile_for(root, comparison)
+    reservation = profile.case_budget.max_cost_usd * len(comparison.arms) * comparison.count
+    campaign = audit_campaign(retained, plan["docker"]["active"], reservation)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     binding = ev.digest(directory / "plan.json")
-    ev.private_create(directory / "attempt.json", {"plan_digest": binding, "created": time.time()})
+    ev.private_create(
+        directory / "attempt.json",
+        {"plan_digest": binding, "created": time.time(), "campaign_budget": campaign},
+    )
     outcomes = {arm: [] for arm in comparison.arms}
     for arm in comparison.arms:
         (directory / arm).mkdir(mode=0o700)
@@ -514,7 +532,9 @@ def main():
     for mode in ("mock", "prepare-live", "run-live", "recover-unsent", "score"):
         modes.add_argument("--" + mode, action="store_true")
     parser.add_argument(
-        "--comparison", choices=("metrics", "references", "bound", "network"), default="metrics"
+        "--comparison",
+        choices=("metrics", "references", "bound", "network", "tail"),
+        default="metrics",
     )
     parser.add_argument("--bound-count", type=int, choices=(10, 20), default=10)
     args = parser.parse_args()
@@ -524,6 +544,7 @@ def main():
         "references": REFERENCE_COMPARISON,
         "bound": replace(BOUND_COMPARISON, count=args.bound_count),
         "network": NETWORK_COMPARISON,
+        "tail": TAIL_COMPARISON,
     }[args.comparison]
     directory = root / comparison.directory
     try:

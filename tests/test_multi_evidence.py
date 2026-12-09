@@ -9,6 +9,7 @@ from rca_agent.docker_integration import validate_bundle
 from rca_agent.graph import CaseContext
 from rca_agent.ipc_protocol import IPCError
 from rca_agent.multi_evidence import (
+    TAIL_SELECTION,
     bound_claim_options,
     build_bundle,
     bundle_arguments,
@@ -223,3 +224,27 @@ def test_network_challenger_requires_in_scope_delay_or_corroborated_error(tools,
     validate_bundle(request, asdict(ctx), 5, enhanced, expanded=True, references="bound")
     with pytest.raises(IPCError, match="observations changed"):
         validate_bundle(request, asdict(ctx), 5, current, expanded=True, references="bound")
+
+
+def test_tail_selection_surfaces_rare_delays_with_sufficient_spans(tools):
+    ctx = build_fixture(tools)
+    trace = tools.case / "traces.parquet"
+    for samples in (100, 300):
+        pq.write_table(
+            pa.table(
+                {
+                    "startTime": [101_000_000] * samples + [110_000_000] * samples,
+                    "serviceName": ["idle"] * (samples * 2),
+                    "duration": [100] * (samples * 2 - 12) + [1_000] * 12,
+                }
+            ),
+            trace,
+        )
+        current = build_bundle(tools.case, ctx, 5, expanded=True)
+        result = build_bundle(tools.case, ctx, 5, expanded=True, network_selection=TAIL_SELECTION)
+        assert all(current[k][:2] == result[k][:2] for k in current)
+        assert (result["metrics"][-1]["service"] == "idle") is (samples == 300)
+        if samples == 300:
+            assert (
+                build_bundle(tools.case, ctx, 5, expanded=True, network_selection=True) == current
+            )

@@ -14,6 +14,7 @@ from decimal import Decimal
 from pathlib import Path
 
 from rca_agent.aiops2025 import AIOPS_HOLDOUT, PREFIX_HOLDOUT, PREFIX_REPLICATION_HOLDOUT
+from rca_agent.aiops2025_duration import DURATION_HOLDOUT, DURATION_WINDOWS, case_root
 from rca_agent.docker_integration import blind_file_hashes, run_session, source_hash
 from rca_agent.docker_probe import docker
 from rca_agent.evaluation_scoring import score_batch, scoring_inputs, verify_scorer
@@ -126,6 +127,9 @@ def plan_case(blind, case, *, multi=False):
 
 
 def blind_source(root, scope):
+    duration_arm = scope.removeprefix("aiops2025-duration-")
+    if duration_arm != scope and duration_arm in DURATION_WINDOWS:
+        return case_root(root / DURATION_HOLDOUT, duration_arm)
     return (
         root
         / {

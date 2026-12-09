@@ -12,11 +12,45 @@ from rca_agent.aiops2025 import (
     validate_aiops_blind,
     validate_prefix_pair,
 )
+from rca_agent.aiops2025_adaptive import route, select_eligible
 from rca_agent.aiops2025_ingest import APM, export_case, log_category, select_signals
 from rca_agent.graph import CaseContext
 from rca_agent.local_pilot import digest, private_create
 from rca_agent.multi_evidence import build_bundle
 from rca_agent.telemetry import EvidenceRegistry, TelemetryTools
+
+
+def test_adaptive_route_needs_both_observable_conditions(tmp_path):
+    pq.write_table(
+        pa.table(
+            {
+                "time": [OFFSET - 120, OFFSET - 60, OFFSET, OFFSET + 60],
+                "inside_latency-mean": [1.0, 1.0, 1.0, 1.0],
+                "outside_latency-mean": [1.0, 1.0, 5.0, 5.0],
+            }
+        ),
+        tmp_path / "metrics.parquet",
+    )
+    rows = [
+        {"service": service, "candidate": service + "_workload"}
+        for service in ("inside", "api", "db")
+    ]
+    assert route(tmp_path, rows) == "ten"
+    assert (
+        route(tmp_path, [*rows[:2], {"service": "outside", "candidate": "outside_workload"}])
+        == "three"
+    )
+    assert route(tmp_path, [*rows[:2], {"service": "db", "candidate": "db_error"}]) == "three"
+
+
+def test_adaptive_selection_preserves_rule_when_no_case_triggers():
+    rows = [
+        {"id": str(i), "fault": "network delay", "start": i * 2000, "end": i * 2000 + 1000}
+        for i in range(10)
+    ]
+    assert select_eligible(rows, {row["id"]: "three" for row in rows}) == {
+        row["id"] for row in rows
+    }
 
 
 def test_blind_export_removes_original_identifiers_and_rejects_raw_logs(tmp_path):

@@ -7,7 +7,7 @@ from decimal import Decimal
 from rca_agent.docker_probe import docker
 from rca_agent.pilot import CATALOG
 
-CAMPAIGN_LIMIT = Decimal("10.00")
+CAMPAIGN_LIMIT = Decimal("20.00")
 JOURNAL_READER = """
 import json
 from pathlib import Path

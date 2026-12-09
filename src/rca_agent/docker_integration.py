@@ -84,9 +84,9 @@ def stage_blind(destination, source=None, case_id=None):
             pa.table({"time": [100, 101], "api_cpu": [1.0, 2.0]}), case / "metrics.parquet"
         )
     else:
-        from rca_agent.phase1 import CASE_ID_PATTERN
+        from rca_agent.phase1 import BLIND_CASE_ID_PATTERN
 
-        if not case_id or not CASE_ID_PATTERN.fullmatch(case_id):
+        if not case_id or not BLIND_CASE_ID_PATTERN.fullmatch(case_id):
             raise ValueError("invalid case")
         root = Path(source).resolve()
         original = root / case_id

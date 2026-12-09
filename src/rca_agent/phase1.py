@@ -24,6 +24,8 @@ BASE = f"https://huggingface.co/datasets/phamquiluan/RCAEval/resolve/{REVISION}"
 FAULTS = ("cpu", "delay", "disk", "loss", "mem", "socket")
 FILES = ("metrics.parquet", "logs.parquet", "traces.parquet", "inject_time.txt")
 CASE_ID_PATTERN = re.compile(r"re2-(?:ob|tt)-v2-[0-9a-f]{32}\Z")
+AIOPS_CASE_ID_PATTERN = re.compile(r"aiops2025-v1-[0-9a-f]{32}\Z")
+BLIND_CASE_ID_PATTERN = re.compile(r"(?:re2-(?:ob|tt)-v2|aiops2025-v1)-[0-9a-f]{32}\Z")
 CASE_PATTERN = re.compile(r"re2ob_[a-z0-9-]+_(?:cpu|delay|disk|loss|mem|socket)_\d+\Z")
 TT_CASE_PATTERN = re.compile(r"re2tt_[a-z0-9-]+_(?:cpu|delay|disk|loss|mem|socket)_\d+\Z")
 
@@ -371,12 +373,12 @@ def load_task(case: Path) -> RCAInput:
     return RCAInput.parse(json.loads((case / "task.json").read_text(encoding="utf-8")))
 
 
-def validate_blind(root: Path, *, count=20) -> None:
+def validate_blind(root: Path, *, count=20, id_pattern=CASE_ID_PATTERN) -> None:
     """Reject unexpected files before giving this directory to a container."""
     if root.is_symlink() or not root.is_dir():
         raise ContractError("blind directory must be a real directory")
     expected = {p.name for p in root.iterdir()}
-    if len(expected) != count or any(not CASE_ID_PATTERN.fullmatch(name) for name in expected):
+    if len(expected) != count or any(not id_pattern.fullmatch(name) for name in expected):
         raise ContractError(f"expected exactly {count} private v2 blind cases")
     for case_id in sorted(expected):
         case = root / case_id

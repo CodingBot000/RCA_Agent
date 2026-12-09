@@ -11,6 +11,14 @@ from decimal import Decimal
 from pathlib import Path
 
 from rca_agent import evaluation as ev
+from rca_agent.aiops2025 import (
+    AIOPS_COUNT,
+    AIOPS_HOLDOUT,
+    AIOPS_REVISION,
+    score_localization,
+    validate_aiops_blind,
+    validate_evaluator_storage,
+)
 from rca_agent.campaign_budget import audit_campaign
 from rca_agent.docker_integration import blind_file_hashes, run_session, source_hash
 from rca_agent.evaluation_scoring import score_batch, scoring_inputs, verify_scorer
@@ -115,7 +123,18 @@ OPERATION_COMPARISON = Comparison(
     50,
     "RE2-TT",
 )
+AIOPS_COMPARISON = Comparison(
+    "aiops2025",
+    AIOPS_HOLDOUT,
+    Path("pilot-private-results/paired-aiops2025-v1"),
+    "aiops2025-paired",
+    ("current", "operation"),
+    AIOPS_COUNT,
+    0,
+    "AIOps2025",
+)
 NETWORK_VARIANTS = {
+    "aiops2025": OPERATION_SELECTION,
     "operation": OPERATION_SELECTION,
     "network": True,
     "tail": TAIL_SELECTION,
@@ -143,7 +162,8 @@ def describe(root, comparison=METRIC_COMPARISON):
     holdout = root / comparison.holdout
     receipt = ev.private_read(holdout / "receipt.json")
     if (
-        receipt["dataset_revision"] != REVISION
+        receipt["dataset_revision"]
+        != (AIOPS_REVISION if comparison == AIOPS_COMPARISON else REVISION)
         or receipt["case_count"] != comparison.count
         or receipt["overlaps"] != 0
         or receipt["excluded_prior_sources"] < comparison.prior_sources
@@ -151,6 +171,7 @@ def describe(root, comparison=METRIC_COMPARISON):
         or (comparison == OPERATION_COMPARISON and receipt.get("operation_focus") is not True)
         or (
             comparison.name in NETWORK_VARIANTS
+            and comparison != AIOPS_COMPARISON
             and (
                 receipt.get("network_focus") is not True
                 or receipt.get("excluded_train_ticket_sources") != comparison.prior_sources
@@ -159,7 +180,10 @@ def describe(root, comparison=METRIC_COMPARISON):
     ):
         raise ValueError("paired holdout receipt invalid")
     blind = holdout / "blind"
-    validate_blind(blind, count=comparison.count)
+    if comparison == AIOPS_COMPARISON:
+        validate_aiops_blind(blind, comparison.count)
+    else:
+        validate_blind(blind, count=comparison.count)
     profile, _ = profile_for(root, comparison)
     cases = []
     for case in sorted(blind.iterdir()):
@@ -247,25 +271,41 @@ def mock_one(blind, case, arm, comparison=METRIC_COMPARISON):
 
 
 def mock_batch(root, directory, description, comparison=METRIC_COMPARISON):
-    dev = ev.describe(root, "development")["cases"][0]
-    dev = {**dev, "output_tokens": description["cases"][0]["output_tokens"]}
-    for arm in comparison.arms:
-        mock_one(root / ev.DEV, dev, arm, comparison)
+    cap = description["cases"][0]["output_tokens"]
+    if comparison == AIOPS_COMPARISON:
+        calibration = root / comparison.holdout / "calibration"
+        validate_aiops_blind(calibration, 2)
+        development = [
+            (
+                calibration,
+                {"case_id": case.name, "files": blind_file_hashes(case), "multi_review": True},
+            )
+            for case in sorted(calibration.iterdir())
+        ]
+    else:
+        development = [(root / ev.DEV, ev.describe(root, "development")["cases"][0])]
+    for blind, dev in development:
+        for arm in comparison.arms:
+            mock_one(blind, {**dev, "output_tokens": cap}, arm, comparison)
     for ordinal, case in enumerate(description["cases"], 1):
         for arm in variants(ordinal, comparison):
             mock_one(root / comparison.holdout / "blind", case, arm, comparison)
         print(json.dumps({"mock_pairs_complete": ordinal}), flush=True)
     ev.private_create(
-        ev.mock_receipt(directory, description), {"development": 2, "pairs": comparison.count}
+        ev.mock_receipt(directory, description),
+        {"development": len(development) * len(comparison.arms), "pairs": comparison.count},
     )
 
 
 def preflight(root, directory, description, comparison=METRIC_COMPARISON):
     if ev.private_read(ev.mock_receipt(directory, description)) != {
-        "development": 2,
+        "development": 4 if comparison == AIOPS_COMPARISON else 2,
         "pairs": comparison.count,
     }:
         raise ValueError("paired mock rehearsal incomplete")
+    if comparison == AIOPS_COMPARISON:
+        validate_evaluator_storage(root / comparison.holdout)
+        return
     scoring_inputs(
         root, root / comparison.holdout, count=comparison.count, dataset=comparison.dataset
     )
@@ -366,7 +406,7 @@ def run_live(root, directory, plan, comparison=METRIC_COMPARISON):
     return finish
 
 
-def paired_hits(current, expanded, *, arms=ARMS):
+def paired_hits(current, expanded, *, arms=ARMS, axes=("service", "indicator")):
     def metric(rows, axis, top):
         return {
             row["case_id"]: row[f"{axis}_rank"] is not None and row[f"{axis}_rank"] <= top
@@ -374,7 +414,7 @@ def paired_hits(current, expanded, *, arms=ARMS):
         }
 
     comparison = {}
-    for axis in ("service", "indicator"):
+    for axis in axes:
         for k in (1, 3):
             a, b = metric(current, axis, k), metric(expanded, axis, k)
             if a.keys() != b.keys() or not a:
@@ -535,7 +575,12 @@ def score(root, directory, comparison=METRIC_COMPARISON):
     summary, rows = {}, {}
     for arm in comparison.arms:
         arm_dir = directory / arm
-        if not (arm_dir / "score.json").exists():
+        if not (arm_dir / "score.json").exists() and comparison == AIOPS_COMPARISON:
+            ev.private_create(
+                arm_dir / "score.json",
+                score_localization(root / comparison.holdout, arm_dir, plan, outcomes[arm]),
+            )
+        elif not (arm_dir / "score.json").exists():
             score_batch(
                 root,
                 arm_dir,
@@ -555,7 +600,12 @@ def score(root, directory, comparison=METRIC_COMPARISON):
     current, expanded = comparison.arms
     aggregate = {
         "variants": summary,
-        "paired": paired_hits(rows[current], rows[expanded], arms=comparison.arms),
+        "paired": paired_hits(
+            rows[current],
+            rows[expanded],
+            arms=comparison.arms,
+            axes=("service",) if comparison == AIOPS_COMPARISON else ("service", "indicator"),
+        ),
     }
     ev.private_create(directory / "aggregate-score.json", aggregate)
     return aggregate
@@ -582,6 +632,7 @@ def main():
         "tail": TAIL_COMPARISON,
         "guarded": GUARDED_COMPARISON,
         "operation": OPERATION_COMPARISON,
+        "aiops2025": AIOPS_COMPARISON,
     }[args.comparison]
     directory = root / comparison.directory
     try:

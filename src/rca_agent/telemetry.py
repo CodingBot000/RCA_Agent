@@ -15,7 +15,7 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 from rca_agent.contracts import ContractError, RCAInput, RCAResult
-from rca_agent.phase1 import CASE_ID_PATTERN, load_task
+from rca_agent.phase1 import BLIND_CASE_ID_PATTERN, load_task
 
 MAX_RESULTS = 100
 
@@ -122,7 +122,7 @@ class EvidenceRegistry:
 
 class TelemetryTools:
     def __init__(self, blind_root: Path, case_id: str, registry: EvidenceRegistry):
-        if not isinstance(case_id, str) or not CASE_ID_PATTERN.fullmatch(case_id):
+        if not isinstance(case_id, str) or not BLIND_CASE_ID_PATTERN.fullmatch(case_id):
             raise ContractError("invalid case ID")
         if blind_root.is_symlink() or not blind_root.is_dir():
             raise ContractError("invalid blind root")

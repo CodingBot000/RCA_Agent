@@ -71,13 +71,14 @@ def test_campaign_budget_retains_unsettled_reservations_and_blocks_before_dispat
         "input_count": 10000,
         "max_output": 1000,
         "state": "COMPLETED",
-        "usage": '{"input_tokens":1000,"output_tokens":100,"cost_usd":"9.49"}',
+        "usage": '{"input_tokens":1000,"output_tokens":100,"cost_usd":"19.49"}',
     }
     unsettled = {**completed, "state": "MANUAL_REVIEW", "usage": None}
     rows = [completed, unsettled]
     receipt = campaign_totals(rows, Decimal(".50"))
     assert Decimal(receipt["unknown_cost_reserved_usd"]) == Decimal("0.00575")
-    assert Decimal(receipt["total_at_risk_usd"]) == Decimal("9.99575")
+    assert Decimal(receipt["total_at_risk_usd"]) == Decimal("19.99575")
+    assert receipt["campaign_limit_usd"] == "20.00"
     with pytest.raises(CampaignBudgetExceeded):
         campaign_totals(rows, Decimal(".51"))
 

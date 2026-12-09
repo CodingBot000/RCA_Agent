@@ -8,7 +8,12 @@ import pytest
 from rca_agent.docker_integration import validate_bundle
 from rca_agent.graph import CaseContext
 from rca_agent.ipc_protocol import IPCError
-from rca_agent.multi_evidence import build_bundle, bundle_arguments, verify_hypotheses
+from rca_agent.multi_evidence import (
+    bound_claim_options,
+    build_bundle,
+    bundle_arguments,
+    verify_hypotheses,
+)
 
 pytest_plugins = ("test_telemetry",)
 
@@ -161,3 +166,60 @@ def test_expansion_preserves_services_and_binds_alternative_claim(tools):
     claim["field"] = "observed_value"
     with pytest.raises(ValueError, match="outside candidate"):
         verify_hypotheses([hypothesis], observations)
+
+
+@pytest.mark.parametrize("signal", ["trace", "metrics", "outside", "no_error"])
+def test_network_challenger_requires_in_scope_delay_or_corroborated_error(tools, signal):
+    ctx = build_fixture(tools)
+    path = tools.case / "metrics.parquet"
+    metrics = pq.read_table(path)
+    metrics = metrics.append_column("idle_latency-90", pa.array([100] * 5 + [120] * 20))
+    if signal in {"metrics", "no_error"}:
+        index = metrics.schema.get_field_index("idle_latency-90")
+        metrics = metrics.set_column(index, "idle_latency-90", pa.array([100] * 5 + [135] * 20))
+        metrics = metrics.append_column(
+            "idle_error", pa.array([0.1] * 5 + [0.11 if signal == "metrics" else 0.1] * 20)
+        )
+    pq.write_table(metrics, path)
+    ctx = CaseContext(ctx.case_id, tuple(metrics.column_names[1:]), ctx.services, 100, 125)
+    if signal in {"trace", "outside"}:
+        after = 110 if signal == "trace" else 125
+        pq.write_table(
+            pa.table(
+                {
+                    "startTime": [101_000_000] * 20 + [after * 1_000_000] * 20,
+                    "serviceName": ["idle"] * 40,
+                    "duration": [100] * 20 + [300] * 20,
+                }
+            ),
+            tools.case / "traces.parquet",
+        )
+    current = build_bundle(tools.case, ctx, 5, expanded=True)
+    enhanced = build_bundle(tools.case, ctx, 5, expanded=True, network_selection=True)
+    assert all(current[key][:2] == enhanced[key][:2] for key in current)
+    assert all(len(rows) == 3 for rows in enhanced.values())
+    if signal in {"outside", "no_error"}:
+        assert enhanced == current
+        return
+    assert enhanced["metrics"][-1]["candidate"] == "idle_latency-90"
+    args = bundle_arguments(ctx, 5, expanded=True, references="bound")
+    observations = []
+    for source, records in enhanced.items():
+        item = tools.record_bundle(source, args, records)
+        observations.append(
+            {
+                "source": source,
+                "case_id": ctx.case_id,
+                "arguments": args,
+                "records": records,
+                "truncated": True,
+                "evidence_id": item.evidence_id,
+                "call_id": item.call_id,
+            }
+        )
+    options = bound_claim_options(observations)
+    assert any(claim["candidate"] == "idle_latency-90" for claim in options.values())
+    request = {"payload": {"phase": "hypothesize", "observations": observations}}
+    validate_bundle(request, asdict(ctx), 5, enhanced, expanded=True, references="bound")
+    with pytest.raises(IPCError, match="observations changed"):
+        validate_bundle(request, asdict(ctx), 5, current, expanded=True, references="bound")

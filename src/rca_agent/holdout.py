@@ -7,10 +7,10 @@ from pathlib import Path
 from rca_agent.development import private_json, source_identities
 from rca_agent.local_pilot import ROOT, private_create, private_directory
 from rca_agent.phase1 import (
-    CASE_PATTERN,
     REVISION,
     export_blind,
     prepare,
+    valid_source_case,
     validate_blind,
     validate_private_sample,
 )
@@ -21,10 +21,13 @@ PAIRED_HOLDOUT = Path("phase1-data/re2-ob-heldout-v4")
 REFERENCE_HOLDOUT = Path("phase1-data/re2-ob-heldout-v5")
 REFERENCE_COUNT = 10
 BOUND_HOLDOUT = Path("phase1-data/re2-tt-bound-holdout-v1")
+NETWORK_HOLDOUT = Path("phase1-data/re2-tt-network-holdout-v1")
 
 
-def prepare_holdout(root, *, paired=False, references=False, train_ticket_count=None):
-    if sum((paired, references, train_ticket_count is not None)) > 1:
+def prepare_holdout(
+    root, *, paired=False, references=False, train_ticket_count=None, network_focus=False
+):
+    if sum((paired, references, train_ticket_count is not None, network_focus)) > 1:
         raise ValueError("choose one holdout scope")
     relative = REFERENCE_HOLDOUT if references else (PAIRED_HOLDOUT if paired else NEW_HOLDOUT)
     count = REFERENCE_COUNT if references else 20
@@ -33,6 +36,8 @@ def prepare_holdout(root, *, paired=False, references=False, train_ticket_count=
         if train_ticket_count not in {10, 20}:
             raise ValueError("invalid Train Ticket cohort size")
         count, dataset, relative = train_ticket_count, "RE2-TT", BOUND_HOLDOUT
+    if network_focus:
+        count, dataset, relative = 10, "RE2-TT", NETWORK_HOLDOUT
     destination = root / relative
     if destination.exists() or destination.is_symlink():
         raise ValueError("holdout already exists")
@@ -65,7 +70,16 @@ def prepare_holdout(root, *, paired=False, references=False, train_ticket_count=
                 private_json(root / PAIRED_HOLDOUT / "evaluator/selection.json")
             ).values()
         )
-    if not all(CASE_PATTERN.fullmatch(case) for case in excluded):
+    previous_tt = set()
+    if network_focus:
+        previous_mapping, _ = validate_private_sample(
+            root / BOUND_HOLDOUT / "private", count=10, dataset="RE2-TT"
+        )
+        previous_tt = {row["source_case"] for row in previous_mapping}
+        if len(previous_tt) != 10 or any(not case.startswith("re2tt_") for case in previous_tt):
+            raise ValueError("previous Train Ticket provenance unavailable")
+        excluded.update(previous_tt)
+    if not all(valid_source_case(case) for case in excluded):
         raise ValueError("invalid previous source")
     tools = root / "pilot-private-results/evaluation-tools"
     with tempfile.TemporaryDirectory(prefix="rca-holdout-", dir=phase1) as temp:
@@ -76,13 +90,18 @@ def prepare_holdout(root, *, paired=False, references=False, train_ticket_count=
             excluded=tuple(excluded),
             count=count,
             dataset=dataset,
+            network_focus=network_focus,
         )
         private = staged / "private"
-        mapping, _ = validate_private_sample(private, count=count, dataset=dataset)
+        mapping, _ = validate_private_sample(
+            private, count=count, dataset=dataset, network_focus=network_focus
+        )
         if {row["source_case"] for row in mapping} & excluded:
             raise ValueError("prior source selected")
         blind = staged / "blind"
-        export_blind(private / "raw", blind, count=count, dataset=dataset)
+        export_blind(
+            private / "raw", blind, count=count, dataset=dataset, network_focus=network_focus
+        )
         validate_blind(blind, count=count)
         build_export(
             private,
@@ -92,6 +111,7 @@ def prepare_holdout(root, *, paired=False, references=False, train_ticket_count=
             tools / "venv/bin/python",
             count=count,
             dataset=dataset,
+            network_focus=network_focus,
         )
         private_directory(staged)
         private_create(
@@ -102,6 +122,11 @@ def prepare_holdout(root, *, paired=False, references=False, train_ticket_count=
                 "case_count": len(mapping),
                 "excluded_prior_sources": len(excluded),
                 "overlaps": 0,
+                **(
+                    {"network_focus": True, "excluded_train_ticket_sources": len(previous_tt)}
+                    if network_focus
+                    else {}
+                ),
             },
         )
         staged.rename(destination)
@@ -115,6 +140,7 @@ if __name__ == "__main__":
     parser.add_argument("--paired", action="store_true")
     parser.add_argument("--references", action="store_true")
     parser.add_argument("--train-ticket-count", choices=(10, 20), type=int)
+    parser.add_argument("--network-focus", action="store_true")
     args = parser.parse_args()
     try:
         print(
@@ -124,6 +150,7 @@ if __name__ == "__main__":
                     paired=args.paired,
                     references=args.references,
                     train_ticket_count=args.train_ticket_count,
+                    network_focus=args.network_focus,
                 ),
                 sort_keys=True,
             )

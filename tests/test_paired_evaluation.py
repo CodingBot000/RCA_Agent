@@ -41,6 +41,18 @@ def test_bound_pair_changes_only_the_citation_mode():
     assert design.dataset == "RE2-TT"
 
 
+def test_network_pair_only_changes_candidate_selection():
+    design = paired.NETWORK_COMPARISON
+    current = paired.case_variant({"case_id": "case"}, "current", design)
+    network = paired.case_variant({"case_id": "case"}, "network", design)
+    assert current == {**network, "network_selection": False}
+    assert network["network_selection"] is True
+    assert network["expanded_metrics"] and network["reference_claims"] == "bound"
+    profile, _ = paired.profile_for(paired.ev.ROOT, design)
+    assert (profile.case_budget.max_calls, profile.case_budget.max_tool_calls) == (1, 3)
+    assert profile.case_budget.max_cost_usd * 2 * design.count == Decimal("0.50")
+
+
 def test_paired_scores_classify_each_case_in_the_same_sample():
     control = [
         {"case_id": "a", "service_rank": 1, "indicator_rank": None},

@@ -3,14 +3,18 @@
 import hashlib
 import math
 import re
+from collections import Counter, defaultdict
 from statistics import median
 
+import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 
 MAX_CANDIDATES = 3
 SIGNALS = ("metrics", "logs", "traces")
 METRICS_PER_SERVICE = 3
+MIN_LATENCY_RATIO = 1.3
 
 
 class EvidenceViolation(ValueError):
@@ -47,7 +51,123 @@ def _metric_signal(times, values, boundary):
     return (score, {"anchor": time, "baseline_value": baseline, "observed_value": value})
 
 
-def _select_metrics(case, context, limit, width):
+def _percentile_90(values):
+    ordered = sorted(values)
+    return ordered[(9 * (len(ordered) - 1)) // 10]
+
+
+def _network_metric_change(times, values, context, boundary):
+    before, after = [], []
+    for timestamp, value in zip(times, values, strict=True):
+        if (
+            type(timestamp) is int
+            and context.start <= timestamp < context.end
+            and type(value) in (int, float)
+            and math.isfinite(value)
+            and value >= 0
+        ):
+            (before if timestamp < boundary else after).append(value)
+    if len(before) < 5 or len(after) < 5:
+        return 0, 0
+    return _percentile_90(before), _percentile_90(after)
+
+
+def _trace_latency_ratios(case, context, boundary, services):
+    path = case / "traces.parquet"
+    if path.is_symlink():
+        raise ValueError("unsafe traces input")
+    if not path.is_file():
+        return {}
+    dataset = ds.dataset(path, format="parquet")
+    if not {"serviceName", "startTime", "duration"} <= set(dataset.schema.names):
+        return {}
+    if not pa.types.is_integer(dataset.schema.field("duration").type):
+        return {}
+    scale = 1_000_000
+    step = math.log(1.1)
+    duration = ds.field("duration")
+    time = ds.field("startTime")
+    scanner = dataset.scanner(
+        columns=["serviceName", "startTime", "duration"],
+        filter=(
+            (time >= context.start * scale)
+            & (time < context.end * scale)
+            & (duration > 0)
+            & ds.field("serviceName").isin(sorted(services))
+        ),
+        batch_size=8192,
+    )
+    counts = defaultdict(Counter)
+    # Aggregate duration into fixed 10% buckets so storage is independent of span count.
+    for batch in scanner.to_batches():
+        table = pa.table(
+            {
+                "service": batch["serviceName"],
+                "after": pc.greater_equal(batch["startTime"], boundary * scale),
+                "bucket": pc.cast(pc.floor(pc.divide(pc.ln(batch["duration"]), step)), pa.int16()),
+            }
+        )
+        groups = table.group_by(["service", "after", "bucket"]).aggregate([("bucket", "count")])
+        for item in groups.to_pylist():
+            counts[item["service"], item["after"]][item["bucket"]] += item["bucket_count"]
+
+    def tail_bucket(histogram):
+        total = sum(histogram.values())
+        if total < 20:
+            return None
+        index = (9 * (total - 1)) // 10
+        for bucket, count in sorted(histogram.items()):
+            if index < count:
+                return bucket
+            index -= count
+        raise ValueError("invalid trace histogram")
+
+    ratios = {}
+    for service in services:
+        before = tail_bucket(counts[service, False])
+        after = tail_bucket(counts[service, True])
+        if before is not None and after is not None:
+            ratios[service] = 1.1 ** (after - before)
+    return ratios
+
+
+def _network_shortlist(case, context, boundary, groups, chosen, times, table):
+    if len(chosen) < 2 or len(groups) <= len(chosen):
+        return chosen
+    ratios = _trace_latency_ratios(case, context, boundary, groups)
+    signals = []
+    for service in groups:
+        error = service + "_error"
+        latency = service + "_latency-90"
+        corroborated = False
+        if error in table.column_names:
+            before, after = _network_metric_change(
+                times, table[error].to_pylist(), context, boundary
+            )
+            corroborated = after > before
+        trace_ratio = ratios.get(service)
+        if trace_ratio is not None and trace_ratio >= MIN_LATENCY_RATIO:
+            signals.append((0, -trace_ratio * (1.25 if corroborated else 1), service))
+        elif trace_ratio is None and corroborated and latency in table.column_names:
+            before, after = _network_metric_change(
+                times, table[latency].to_pylist(), context, boundary
+            )
+            if before > 0 and after / before >= MIN_LATENCY_RATIO:
+                signals.append((1, -(after / before), service))
+    if not signals:
+        return chosen
+    _, _, service = min(signals)
+    if service in chosen:
+        return chosen
+    # Only extend the weakest slot, then prefer evidence for the observed network shift.
+    group = sorted(
+        groups[service],
+        key=lambda row: not row["candidate"].endswith(("_latency-90", "_error")),
+    )
+    return {**dict(list(chosen.items())[:-1]), service: group}
+
+
+def _select_metrics(case, context, limit, width, *, network_selection=False):
     path = case / "metrics.parquet"
     if path.is_symlink():
         raise ValueError("unsafe metrics input")
@@ -59,20 +179,30 @@ def _select_metrics(case, context, limit, width):
     times = table["time"].to_pylist()
     # The first fifth is a uniform, label-independent reference window.
     boundary = context.start + max(1, (context.end - context.start) // 5)
+    # Case contexts can be narrower than the underlying file.
+    in_scope = [
+        i
+        for i, time in enumerate(times)
+        if type(time) is int and context.start <= time < context.end
+    ]
+    scoped_times = [times[i] for i in in_scope]
     scores = []
     for name in indicators:
-        signal = _metric_signal(times, table[name].to_pylist(), boundary)
+        values = table[name].to_pylist()
+        signal = _metric_signal(scoped_times, [values[i] for i in in_scope], boundary)
         if signal is not None:
             score, evidence = signal
             scores.append((-score, name, evidence))
-    chosen = {}
+    ranked = {}
+    max_width = None if network_selection else width
     for _, name, evidence in sorted(scores):
         service = name.split("_", 1)[0]
-        if service not in chosen and len(chosen) == limit:
-            continue
-        group = chosen.setdefault(service, [])
-        if len(group) < width:
+        group = ranked.setdefault(service, [])
+        if max_width is None or len(group) < max_width:
             group.append({"candidate": name, "service": service, **evidence})
+    chosen = {name: group[:width] for name, group in list(ranked.items())[:limit]}
+    if network_selection:
+        chosen = _network_shortlist(case, context, boundary, ranked, chosen, times, table)
     return list(chosen.values())
 
 
@@ -147,9 +277,13 @@ def _group_rows(groups, rows):
     return records
 
 
-def build_bundle(case, context, max_records, *, expanded=False):
+def build_bundle(case, context, max_records, *, expanded=False, network_selection=False):
     limit = min(max_records, MAX_CANDIDATES)
-    groups = _select_metrics(case, context, limit, METRICS_PER_SERVICE if expanded else 1)
+    if network_selection and not expanded:
+        raise ValueError("network selection requires expanded metrics")
+    width = METRICS_PER_SERVICE if expanded else 1
+    groups = _select_metrics(case, context, limit, width, network_selection=network_selection)
+    groups = [group[:width] for group in groups]
     if not groups:
         raise ValueError("no candidate metric can be compared")
     metrics = [row for group in groups for row in group]

@@ -28,6 +28,12 @@ CASE_PATTERN = re.compile(r"re2ob_[a-z0-9-]+_(?:cpu|delay|disk|loss|mem|socket)_
 TT_CASE_PATTERN = re.compile(r"re2tt_[a-z0-9-]+_(?:cpu|delay|disk|loss|mem|socket)_\d+\Z")
 
 
+def valid_source_case(value: str) -> bool:
+    return isinstance(value, str) and bool(
+        CASE_PATTERN.fullmatch(value) or TT_CASE_PATTERN.fullmatch(value)
+    )
+
+
 def _order(value: str) -> str:
     return hashlib.sha256(f"42:{value}".encode()).hexdigest()
 
@@ -77,9 +83,11 @@ def case_id(key: bytes, domain: str, source_case: str) -> str:
 
 
 def select_cases(
-    rows: list[dict], key: bytes, excluded=(), *, count=20, dataset="RE2-OB"
+    rows: list[dict], key: bytes, excluded=(), *, count=20, dataset="RE2-OB", network_focus=False
 ) -> list[dict]:
-    """Select 20 non-legacy cases using a private key and balanced fault strata."""
+    """Select non-legacy cases using a private key and fixed fault strata."""
+    if network_focus and (dataset != "RE2-TT" or count != 10):
+        raise ValueError("invalid network comparison cohort")
     if dataset == "RE2-OB":
         legacy = {r["case"] for r in _legacy_select_cases(rows)}
         legacy.update(excluded)
@@ -112,11 +120,14 @@ def select_cases(
         return sorted(pool, key=lambda r: _keyed_order(key, "phase-order", r["case"]))
     groups = {f: [r for r in pool if r["fault"] == f] for f in FAULTS}
     order = sorted(FAULTS, key=lambda f: _keyed_order(key, "fault", f))
-    minimum, surplus = divmod(count, len(FAULTS))
-    extra = [fault for fault in order if len(groups[fault]) > minimum][:surplus]
-    if len(extra) < surplus:
-        raise ValueError("insufficient cases for balanced selection")
-    quotas = {f: minimum + (f in extra) for f in FAULTS}
+    if network_focus:
+        quotas = {fault: 3 if fault in {"delay", "loss"} else 1 for fault in FAULTS}
+    else:
+        minimum, surplus = divmod(count, len(FAULTS))
+        extra = [fault for fault in order if len(groups[fault]) > minimum][:surplus]
+        if len(extra) < surplus:
+            raise ValueError("insufficient cases for balanced selection")
+        quotas = {f: minimum + (f in extra) for f in FAULTS}
     counts: Counter = Counter()
     selected = []
     for fault in order:
@@ -170,6 +181,7 @@ def prepare(
     excluded=(),
     count=20,
     dataset="RE2-OB",
+    network_focus=False,
 ) -> None:
     """Download a secret sample; an existing private key can reproduce it."""
     destination.mkdir(mode=0o700, parents=True, exist_ok=False)
@@ -194,9 +206,10 @@ def prepare(
         excluded,
         count=count,
         dataset=dataset,
+        network_focus=network_focus,
     )
     if excluded:
-        if not all(CASE_PATTERN.fullmatch(name) for name in excluded):
+        if not all(valid_source_case(name) for name in excluded):
             raise ContractError("invalid excluded source")
         (private / "excluded.json").write_text(json.dumps(sorted(set(excluded))))
     raw = private / "raw"
@@ -231,7 +244,7 @@ def prepare(
 
 
 def validate_private_sample(
-    private: Path, *, count=20, dataset="RE2-OB"
+    private: Path, *, count=20, dataset="RE2-OB", network_focus=False
 ) -> tuple[list[dict], bytes]:
     index = private / "cases.parquet"
     mapping_file = private / "mapping.json"
@@ -244,9 +257,7 @@ def validate_private_sample(
     if exclusions.is_symlink():
         raise ContractError("exclusions must be independent")
     excluded = json.loads(exclusions.read_text()) if exclusions.is_file() else []
-    if not isinstance(excluded, list) or any(
-        not isinstance(name, str) or not CASE_PATTERN.fullmatch(name) for name in excluded
-    ):
+    if not isinstance(excluded, list) or any(not valid_source_case(name) for name in excluded):
         raise ContractError("invalid excluded source")
     rows = read_index(index, include_signals=True) if dataset == "RE2-TT" else read_index(index)
     selected = select_cases(
@@ -255,6 +266,7 @@ def validate_private_sample(
         excluded,
         count=count,
         dataset=dataset,
+        network_focus=network_focus,
     )
     mapping = json.loads(mapping_file.read_text())
     expected = [
@@ -271,7 +283,9 @@ def validate_private_sample(
     return mapping, key
 
 
-def export_blind(raw: Path, output: Path, *, count=20, dataset="RE2-OB") -> None:
+def export_blind(
+    raw: Path, output: Path, *, count=20, dataset="RE2-OB", network_focus=False
+) -> None:
     """Export transformed v2 data; host must mount only output read-only."""
     import pyarrow.parquet as pq
 
@@ -279,7 +293,9 @@ def export_blind(raw: Path, output: Path, *, count=20, dataset="RE2-OB") -> None
 
     if raw.is_symlink() or not raw.is_dir():
         raise ContractError("raw must be a directory")
-    mapping, key = validate_private_sample(raw.parent, count=count, dataset=dataset)
+    mapping, key = validate_private_sample(
+        raw.parent, count=count, dataset=dataset, network_focus=network_focus
+    )
     expected = {item["case_id"] for item in mapping}
     if {p.name for p in raw.iterdir()} != expected:
         raise ContractError(f"expected exactly {count} private cases")

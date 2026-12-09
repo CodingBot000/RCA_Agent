@@ -87,6 +87,21 @@ def test_train_ticket_selection_is_balanced_and_requires_three_signals():
     assert sorted(Counter(row["fault"] for row in selected).values()) == [1, 1, 2, 2, 2, 2]
     assert all(row["has_logs"] and row["has_traces"] for row in selected)
     assert case_id(b"x" * 32, "test", selected[0]["case"]).startswith("re2-tt-v2-")
+    excluded = {row["case"] for row in selected}
+    for row in rows:
+        row["has_logs"] = True
+    network = select_cases(
+        rows, b"x" * 32, excluded, count=10, dataset="RE2-TT", network_focus=True
+    )
+    assert Counter(row["fault"] for row in network) == {
+        "delay": 3,
+        "loss": 3,
+        "cpu": 1,
+        "disk": 1,
+        "mem": 1,
+        "socket": 1,
+    }
+    assert not (excluded & {row["case"] for row in network})
 
 
 @pytest.fixture

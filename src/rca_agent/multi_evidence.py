@@ -29,7 +29,7 @@ class EvidenceViolation(ValueError):
         super().__init__(message)
 
 
-def _metric_signal(times, values, boundary):
+def _metric_signal(times, values, boundary, *, minimum_baseline=1):
     points = [
         (t, v)
         for t, v in zip(times, values, strict=True)
@@ -37,7 +37,7 @@ def _metric_signal(times, values, boundary):
     ]
     before = [v for t, v in points if t < boundary]
     after = [(t, v) for t, v in points if t >= boundary]
-    if not before or not after:
+    if len(before) < minimum_baseline or not after:
         return None
     baseline = median(before)
     deviations = [abs(v - baseline) for v in before]
@@ -225,7 +225,7 @@ def _network_shortlist(
     return {**dict(list(chosen.items())[:-1]), service: group}
 
 
-def _select_metrics(case, context, limit, width, *, network_selection=False):
+def _select_metrics(case, context, limit, width, *, network_selection=False, baseline_end=None):
     path = case / "metrics.parquet"
     if path.is_symlink():
         raise ValueError("unsafe metrics input")
@@ -236,7 +236,15 @@ def _select_metrics(case, context, limit, width, *, network_selection=False):
     table = source.read(columns=["time", *indicators])
     times = table["time"].to_pylist()
     # The first fifth is a uniform, label-independent reference window.
-    boundary = context.start + max(1, (context.end - context.start) // 5)
+    if baseline_end is not None and (
+        type(baseline_end) is not int or not context.start < baseline_end < context.end
+    ):
+        raise ValueError("reference end outside authorized case window")
+    boundary = (
+        baseline_end
+        if baseline_end is not None
+        else context.start + max(1, (context.end - context.start) // 5)
+    )
     # Case contexts can be narrower than the underlying file.
     in_scope = [
         i
@@ -247,7 +255,12 @@ def _select_metrics(case, context, limit, width, *, network_selection=False):
     scores = []
     for name in indicators:
         values = table[name].to_pylist()
-        signal = _metric_signal(scoped_times, [values[i] for i in in_scope], boundary)
+        signal = _metric_signal(
+            scoped_times,
+            [values[i] for i in in_scope],
+            boundary,
+            minimum_baseline=2 if baseline_end is not None else 1,
+        )
         if signal is not None:
             score, evidence = signal
             scores.append((-score, name, evidence))
@@ -275,7 +288,7 @@ def _select_metrics(case, context, limit, width, *, network_selection=False):
     return list(chosen.values())
 
 
-def _nearest_signal(case, context, metrics, source):
+def _nearest_signal(case, context, metrics, source, *, after=None):
     logs = source == "logs"
     time, field, scale = (
         ("timestamp", "container_name", 1) if logs else ("startTime", "serviceName", 1_000_000)
@@ -292,7 +305,7 @@ def _nearest_signal(case, context, metrics, source):
         extra = ("message",) if logs else ("operationName", "duration", "statusCode")
         columns = [time, field, *[name for name in extra if name in dataset.schema.names]]
         filters = (
-            (ds.field(time) >= context.start * scale)
+            (ds.field(time) >= (after if after is not None else context.start) * scale)
             & (ds.field(time) < context.end * scale)
             & ds.field(field).isin(list(targets))
         )
@@ -346,14 +359,18 @@ def _group_rows(groups, rows):
     return records
 
 
-def build_bundle(case, context, max_records, *, expanded=False, network_selection=False):
+def build_bundle(
+    case, context, max_records, *, expanded=False, network_selection=False, baseline_end=None
+):
     limit = min(max_records, MAX_CANDIDATES)
     if type(network_selection) is not bool and network_selection not in NETWORK_SELECTIONS:
         raise ValueError("invalid service candidate selection")
     if network_selection and not expanded:
         raise ValueError("network selection requires expanded metrics")
     width = METRICS_PER_SERVICE if expanded else 1
-    groups = _select_metrics(case, context, limit, width, network_selection=network_selection)
+    groups = _select_metrics(
+        case, context, limit, width, network_selection=network_selection, baseline_end=baseline_end
+    )
     groups = [group[:width] for group in groups]
     if not groups:
         raise ValueError("no candidate metric can be compared")
@@ -361,7 +378,9 @@ def build_bundle(case, context, max_records, *, expanded=False, network_selectio
     return {
         "metrics": _group_rows(groups, metrics),
         **{
-            source: _group_rows(groups, _nearest_signal(case, context, metrics, source))
+            source: _group_rows(
+                groups, _nearest_signal(case, context, metrics, source, after=baseline_end)
+            )
             for source in ("logs", "traces")
         },
     }

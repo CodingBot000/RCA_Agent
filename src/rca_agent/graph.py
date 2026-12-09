@@ -206,6 +206,7 @@ def run_agent(
     expanded_metrics: bool = False,
     reference_claims: bool | str = False,
     network_selection: bool | str = False,
+    baseline_end: int | None = None,
 ) -> dict[str, Any]:
     """No network/model calls; reasoning and tools are supplied by the caller."""
     if (
@@ -224,6 +225,8 @@ def run_agent(
         raise ValueError("claim references require expanded metrics")
     if network_selection and reference_claims != "bound":
         raise ValueError("network selection requires bound claims")
+    if baseline_end is not None and reference_claims != "bound":
+        raise ValueError("explicit reference end requires bound claims")
     budget_limits = getattr(reasoner, "execution_limits", None)
     if callable(budget_limits):
         allowed_calls, allowed_iterations = budget_limits()
@@ -384,6 +387,7 @@ def run_agent(
                     observation_limits.max_records,
                     expanded=expanded_metrics,
                     network_selection=network_selection,
+                    baseline_end=baseline_end,
                 )
             except (ValueError, OSError, KeyError, TypeError):
                 return {"failure": "seed_evidence_unavailable"}

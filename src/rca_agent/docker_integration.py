@@ -397,6 +397,7 @@ def run_session(
     multi_review = False
     expanded_metrics = False
     network_selection = False
+    baseline_end = None
     reference_claims = False
     if evaluation_case is not None:
         if not evidence_review or case_id != evaluation_case["case_id"]:
@@ -405,6 +406,11 @@ def run_session(
         expanded_metrics = evaluation_case.get("expanded_metrics") is True
         reference_claims = evaluation_case.get("reference_claims", False)
         network_selection = evaluation_case.get("network_selection", False)
+        baseline_end = evaluation_case.get("baseline_end")
+        if baseline_end is not None and (
+            type(baseline_end) is not int or reference_claims != "bound"
+        ):
+            raise ValueError("explicit reference end requires bound claims")
         if (
             type(network_selection) is not bool and network_selection not in NETWORK_SELECTIONS
         ) or (network_selection and reference_claims != "bound"):
@@ -493,6 +499,7 @@ def run_session(
                     seed_rows,
                     expanded=expanded_metrics,
                     network_selection=network_selection,
+                    baseline_end=baseline_end,
                 )
                 if multi_review
                 else None
@@ -514,6 +521,7 @@ def run_session(
                 "expanded_metrics": expanded_metrics,
                 "reference_claims": reference_claims,
                 "network_selection": network_selection,
+                "baseline_end": baseline_end,
             }
             if runtime is not None:
                 common.update(runtime.public_role_config())

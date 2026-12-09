@@ -471,6 +471,7 @@ def agent(config):
         expanded_metrics=config.get("expanded_metrics") is True,
         reference_claims=config.get("reference_claims", False),
         network_selection=config.get("network_selection", False),
+        baseline_end=config.get("baseline_end"),
     )
     observed = sorted(
         {

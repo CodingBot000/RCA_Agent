@@ -4,9 +4,19 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from rca_agent.aiops2025 import case_alias, query_window, score_localization, validate_aiops_blind
+from rca_agent.aiops2025 import (
+    OFFSET,
+    case_alias,
+    query_window,
+    score_localization,
+    validate_aiops_blind,
+    validate_prefix_pair,
+)
 from rca_agent.aiops2025_ingest import APM, export_case, log_category, select_signals
+from rca_agent.graph import CaseContext
 from rca_agent.local_pilot import digest, private_create
+from rca_agent.multi_evidence import build_bundle
+from rca_agent.telemetry import EvidenceRegistry, TelemetryTools
 
 
 def test_blind_export_removes_original_identifiers_and_rejects_raw_logs(tmp_path):
@@ -131,3 +141,48 @@ def test_scoring_waits_for_seal_and_counts_either_endpoint(tmp_path):
     score = score_localization(tmp_path, tmp_path, plan, records)
     assert score["summary"]["service"] == {"AC@1": 1.0, "AC@3": 1.0}
     assert score["cases"][0]["endpoint_hits_at_3"] == 1
+
+
+def test_three_minute_reference_keeps_the_query_window_and_anchors(tmp_path):
+    start = int(datetime(2025, 6, 6, tzinfo=UTC).timestamp())
+    cid = "aiops2025-v1-" + "a" * 32
+    query = {
+        "id": cid,
+        "start": start,
+        "end": start + 600,
+        "fault": "network delay",
+        "endpoints": ("frontend", "backend"),
+    }
+    metrics = {
+        name: [
+            {
+                "time": datetime.fromtimestamp(t, UTC).isoformat(),
+                **dict.fromkeys(APM.values(), 1 if t < start else 9),
+            }
+            for t in range(start - 180, start + 600, 60)
+        ]
+        for name in ("frontend", "backend", "cache")
+    }
+    logs = [
+        (start - 1, "frontend-abc", "warning event"),
+        (start, "frontend-abc", "application event"),
+    ]
+    traces = [[(start * 1_000_000, start * 1000, 30, "check", "frontend")]]
+    zero, three = tmp_path / "zero", tmp_path / "three"
+    for path in (zero, three):
+        path.mkdir()
+    original = export_case(zero, query, bytes(32), metrics, {"logs": [logs[1:]], "traces": traces})
+    earlier = {**query, "start": start - 180, "query_start": start}
+    assert (
+        export_case(three, earlier, bytes(32), metrics, {"logs": [logs], "traces": traces})
+        == original
+    )
+    validate_prefix_pair(zero / cid, three / cid)
+    validate_aiops_blind(three, 1, prefix_seconds=180)
+    tools = TelemetryTools(three, cid, EvidenceRegistry(cid))
+    ctx = CaseContext.from_tools(tools)
+    bundle = build_bundle(tools.case, ctx, 5, expanded=True, baseline_end=OFFSET)
+    assert all(row["anchor"] >= OFFSET and row["baseline_value"] == 1 for row in bundle["metrics"])
+    assert all(row.get("message") != "warning event" for row in bundle["logs"])
+    with pytest.raises(ValueError, match="reference end"):
+        build_bundle(tools.case, ctx, 5, expanded=True, baseline_end=OFFSET - 180)

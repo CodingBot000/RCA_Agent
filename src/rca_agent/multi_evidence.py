@@ -127,17 +127,20 @@ def _trace_latency_signals(case, context, boundary, services, *, tail=False):
 
     signals = {}
     for service in services:
-        percentile = 99 if tail else 90
-        before = tail_bucket(counts[service, False], percentile)
-        after = tail_bucket(counts[service, True], percentile)
-        if before is not None and after is not None:
-            ratio = 1.1 ** (after - before)
-            p90 = ratio
-            if tail:
-                p90_before = tail_bucket(counts[service, False], 90)
-                p90_after = tail_bucket(counts[service, True], 90)
-                p90 = 1.1 ** (p90_after - p90_before)
-            signals[service] = (ratio, 1.1**after - 1.1**before if tail else ratio, p90)
+        earlier, later = counts[service, False], counts[service, True]
+        p90_before, p90_after = tail_bucket(earlier, 90), tail_bucket(later, 90)
+        if p90_before is None or p90_after is None:
+            continue
+        p90 = 1.1 ** (p90_after - p90_before)
+        ratio, score = p90, p90
+        if tail:
+            before, after = tail_bucket(earlier, 99), tail_bucket(later, 99)
+            ratio, score = (
+                (None, None)
+                if before is None or after is None
+                else (1.1 ** (after - before), 1.1**after - 1.1**before)
+            )
+        signals[service] = ratio, score, p90
     return signals
 
 
@@ -158,9 +161,10 @@ def _network_shortlist(
             )
             corroborated = after > before
         trace_signal = trace.get(service)
-        if trace_signal is not None and trace_signal[0] >= MIN_LATENCY_RATIO:
-            signals.append((0, -trace_signal[1] * (1.25 if corroborated else 1), service))
-        elif trace_signal is None and corroborated and latency in table.column_names:
+        ratio, score, _ = trace_signal or (None, None, None)
+        if ratio is not None and ratio >= MIN_LATENCY_RATIO:
+            signals.append((0, -score * (1.25 if corroborated else 1), service))
+        elif ratio is None and corroborated and latency in table.column_names:
             before, after = _network_metric_change(
                 times, table[latency].to_pylist(), context, boundary
             )

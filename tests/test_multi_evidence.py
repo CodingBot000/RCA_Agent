@@ -251,16 +251,21 @@ def test_tail_selection_surfaces_rare_delays_with_sufficient_spans(tools):
             )
 
 
-def test_tail_guard_keeps_candidate_with_stronger_sustained_delay(tools):
+@pytest.mark.parametrize("incumbent_samples", [75, 300])
+def test_tail_guard_keeps_candidate_with_stronger_sustained_delay(tools, incumbent_samples):
     ctx = build_fixture(tools)
     samples = 300
     period = [101_000_000] * samples + [110_000_000] * samples
+    incumbent_period = [101_000_000] * incumbent_samples + [110_000_000] * incumbent_samples
     pq.write_table(
         pa.table(
             {
-                "startTime": period * 2,
-                "serviceName": ["worker"] * (samples * 2) + ["idle"] * (samples * 2),
-                "duration": [100] * samples + [350] * samples + [100] * 588 + [1_000] * 12,
+                "startTime": incumbent_period + period,
+                "serviceName": ["worker"] * (incumbent_samples * 2) + ["idle"] * (samples * 2),
+                "duration": [100] * incumbent_samples
+                + [350] * incumbent_samples
+                + [100] * 588
+                + [1_000] * 12,
             }
         ),
         tools.case / "traces.parquet",

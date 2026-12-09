@@ -12,6 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 
 from rca_agent.local_pilot import ROOT, digest, private_read
@@ -20,6 +21,9 @@ from rca_agent.phase1 import AIOPS_CASE_ID_PATTERN, load_task, validate_blind
 AIOPS_HOLDOUT = Path("phase1-data/aiops2025-v1")
 AIOPS_REVISION = "2d0de04d966ae585c93601c6691348d91905d59c"
 AIOPS_COUNT = 10
+PREFIX_HOLDOUT = Path("phase1-data/aiops2025-prefix-v1")
+PREFIX_SECONDS = 180
+PREFIX_DAYS = tuple(f"2025-06-{day}" for day in range(10, 15))
 OFFSET = 1_000_000
 LOG_CATEGORIES = {"application event", "warning event", "error event"}
 CALIBRATION_DAY = "2025-06-06"
@@ -48,7 +52,7 @@ def query_window(description):
     return start, end
 
 
-def select_cases(inputs, labels, key):
+def select_cases(inputs, labels, key, *, holdout_days=HOLDOUT_DAYS):
     queries = {r["uuid"]: r["Anomaly Description"] for r in inputs}
     answers = {r["uuid"]: r for r in labels}
     if (
@@ -57,7 +61,7 @@ def select_cases(inputs, labels, key):
         or queries.keys() != answers.keys()
     ):
         raise ValueError("AIOps2025 input and label inventories differ")
-    groups = {(day, fault): [] for day in (CALIBRATION_DAY, *HOLDOUT_DAYS) for fault in FAULTS}
+    groups = {(day, fault): [] for day in (CALIBRATION_DAY, *holdout_days) for fault in FAULTS}
     for identity, answer in answers.items():
         if answer["fault_type"] not in FAULTS or answer["instance_type"] != "service":
             continue
@@ -84,7 +88,7 @@ def select_cases(inputs, labels, key):
     for fault in FAULTS:
         calibration_options = sorted(groups[CALIBRATION_DAY, fault], key=lambda row: row["id"])
         options = sorted(
-            (row for day in HOLDOUT_DAYS for row in groups[day, fault]), key=lambda row: row["id"]
+            (row for day in holdout_days for row in groups[day, fault]), key=lambda row: row["id"]
         )
         if not calibration_options or len(options) < AIOPS_COUNT // len(FAULTS):
             raise ValueError("insufficient eligible independent windows")
@@ -96,7 +100,7 @@ def select_cases(inputs, labels, key):
     return calibration, holdout
 
 
-def validate_aiops_blind(path, count):
+def validate_aiops_blind(path, count, *, prefix_seconds=0):
     validate_blind(path, count=count, id_pattern=AIOPS_CASE_ID_PATTERN)
     for case in path.iterdir():
         task = load_task(case)
@@ -135,7 +139,8 @@ def validate_aiops_blind(path, count):
                 raise ValueError("AIOps2025 blind signal is empty")
             for batch in parquet.iter_batches(columns=cols, batch_size=8192):
                 if any(
-                    type(t) is not int or not OFFSET * scale <= t < (OFFSET + 2100) * scale
+                    type(t) is not int
+                    or not (OFFSET - prefix_seconds) * scale <= t < (OFFSET + 2100) * scale
                     for t in batch[time].to_pylist()
                 ):
                     raise ValueError("AIOps2025 blind timestamp is outside its relative range")
@@ -150,7 +155,25 @@ def validate_aiops_blind(path, count):
                     raise ValueError("AIOps2025 blind trace contains unapproved operation")
 
 
-def score_localization(holdout, directory, plan, outcomes):
+def validate_prefix_pair(zero, three):
+    if (zero / "task.json").read_bytes() != (three / "task.json").read_bytes():
+        raise ValueError("prefix changes case identity or candidate set")
+    for file, column, scale in (
+        ("metrics.parquet", "time", 1),
+        ("logs.parquet", "timestamp", 1),
+        ("traces.parquet", "startTime", 1_000_000),
+    ):
+        current = pq.read_table(zero / file)
+        expanded = pq.read_table(three / file)
+        prior = pc.less(expanded[column], OFFSET * scale)
+        if not expanded.filter(pc.invert(prior)).equals(current):
+            raise ValueError("prefix changes the official observation window")
+        if file == "metrics.parquet" and expanded.filter(prior).num_rows < 2:
+            raise ValueError("prefix lacks baseline metric time points")
+    return True
+
+
+def score_localization(holdout, directory, plan, outcomes, *, prefixed=False):
     receipt_path = holdout / "receipt.json"
     if outcomes["status"] != "COMPLETE" or digest(receipt_path) != plan["holdout_receipt"]:
         raise ValueError("AIOps2025 comparison is not sealed")
@@ -177,10 +200,11 @@ def score_localization(holdout, directory, plan, outcomes):
             from rca_agent.contracts import RCAInput, RCAResult
 
             artifact_path = directory / outcome["artifact"]
-            case = holdout / "blind" / case_id
+            case = holdout / ("blind-prefixed" if prefixed else "blind") / case_id
+            files = cases[case_id]["prefixed_files" if prefixed else "files"]
             if (
                 digest(artifact_path) != outcome["artifact_digest"]
-                or digest(case / "task.json") != cases[case_id]["files"]["task.json"]
+                or digest(case / "task.json") != files["task.json"]
             ):
                 raise ValueError("AIOps2025 scored inputs changed")
             artifact = private_read(artifact_path)
@@ -258,11 +282,19 @@ def validate_evaluator_storage(holdout):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--prepare", action="store_true", required=True)
-    parser.parse_args()
+    parser.add_argument("--prefix", action="store_true")
+    args = parser.parse_args()
     from rca_agent.aiops2025_ingest import prepare_aiops
 
     try:
-        print(json.dumps(prepare_aiops(ROOT / AIOPS_HOLDOUT), sort_keys=True))
+        print(
+            json.dumps(
+                prepare_aiops(
+                    ROOT / (PREFIX_HOLDOUT if args.prefix else AIOPS_HOLDOUT), prefix=args.prefix
+                ),
+                sort_keys=True,
+            )
+        )
     except (OSError, ValueError, KeyError, TypeError) as error:
         print(json.dumps({"status": "AIOPS2025_BLOCKED", "error_class": type(error).__name__}))
         raise SystemExit(2) from None

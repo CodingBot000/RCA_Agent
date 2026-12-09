@@ -21,11 +21,15 @@ from rca_agent.aiops2025 import (
     AIOPS_REVISION,
     CST,
     FAULTS,
+    HOLDOUT_DAYS,
     METADATA,
     OFFSET,
+    PREFIX_DAYS,
+    PREFIX_SECONDS,
     case_alias,
     select_cases,
     validate_aiops_blind,
+    validate_prefix_pair,
 )
 from rca_agent.local_pilot import digest, private_create
 from rca_agent.phase1 import read_private_key
@@ -188,14 +192,14 @@ def export_case(destination, case, key, metrics, signals):
                     if second in column:
                         raise ValueError("ambiguous APM time point")
                     column[second] = float(number)
-            if len(column) >= 5:
+            if sum(t >= case.get("query_start", case["start"]) for t in column) >= 5:
                 values[alias + "_" + canonical] = column
     if len({name.split("_")[0] for name in values}) < 3:
         raise ValueError("insufficient eligible APM services")
     ticks = sorted({second for column in values.values() for second in column})
     if len(ticks) < 8:
         raise ValueError("insufficient APM time points")
-    shift = OFFSET - case["start"]
+    shift = OFFSET - case.get("query_start", case["start"])
 
     def rel(second):
         return second + shift
@@ -265,7 +269,7 @@ def export_case(destination, case, key, metrics, signals):
     }
 
 
-def prepare_aiops(root):
+def prepare_aiops(root, *, prefix=False):
     private = root / "private"
     if root.is_symlink() or private.is_symlink():
         raise ValueError("unsafe AIOps2025 storage")
@@ -300,14 +304,22 @@ def prepare_aiops(root):
     key = read_private_key(key_path)
     inputs = json.loads((upstream / "input.json").read_text())
     labels = [json.loads(row) for row in (upstream / "groundtruth.jsonl").read_text().splitlines()]
-    calibration, holdout = select_cases(inputs, labels, key)
+    calibration, holdout = select_cases(
+        inputs, labels, key, holdout_days=PREFIX_DAYS if prefix else HOLDOUT_DAYS
+    )
     calibration_ids = {row["id"] for row in calibration}
     days = sorted({row["day"] for row in calibration + holdout})
     with tempfile.TemporaryDirectory(prefix="aiops2025-", dir=root) as temporary:
         from pathlib import Path
 
         stage = Path(temporary)
-        for name in ("blind", "calibration", "eligible"):
+        published = (
+            ("blind", "calibration", "blind-prefixed", "calibration-prefixed")
+            if prefix
+            else ("blind", "calibration")
+        )
+        temporary_dirs = ("eligible", "eligible-prefixed") if prefix else ("eligible",)
+        for name in (*published, *temporary_dirs):
             (stage / name).mkdir(mode=0o700)
         answers = {}
         calibration_answers = {}
@@ -321,18 +333,55 @@ def prepare_aiops(root):
             with path.open("rb") as stream:
                 if hashlib.file_digest(stream, "md5").hexdigest() != checks[name]:
                     raise ValueError("AIOps2025 archive checksum differs")
-            metrics, observed = read_day(path, cases)
+            query_cases = {
+                case["id"]: {
+                    **case,
+                    "start": case["start"] - PREFIX_SECONDS,
+                    "query_start": case["start"],
+                }
+                if prefix
+                else case
+                for case in cases
+            }
+            kept = [
+                q
+                for q in query_cases.values()
+                if datetime.fromtimestamp(q["start"], CST).date().isoformat() == day
+            ]
+            if not kept:
+                missing_signals += len(cases)
+                continue
+            metrics, observed = read_day(path, kept)
             for case in cases:
                 is_calibration = case["id"] in calibration_ids
                 data = observed.get(case["id"], {})
+                current = {
+                    k: [
+                        [
+                            row
+                            for row in batch
+                            if row[0] >= case["start"] * (MICROSECOND if k == "traces" else 1)
+                        ]
+                        for batch in rows
+                    ]
+                    for k, rows in data.items()
+                }
                 if not is_calibration and (
-                    not any(data.get("logs", ())) or not any(data.get("traces", ()))
+                    not any(current.get("logs", ())) or not any(current.get("traces", ()))
                 ):
                     missing_signals += 1
                     continue
                 destination = stage / ("calibration" if is_calibration else "eligible")
                 labels = calibration_answers if is_calibration else answers
-                labels[case["id"]] = export_case(destination, case, key, metrics, data)
+                labels[case["id"]] = export_case(destination, case, key, metrics, current)
+                if prefix:
+                    prefix_dest = stage / (destination.name + "-prefixed")
+                    if (
+                        export_case(prefix_dest, query_cases[case["id"]], key, metrics, data)
+                        != labels[case["id"]]
+                    ):
+                        raise ValueError("prefix changes answer alias")
+                    validate_prefix_pair(destination / case["id"], prefix_dest / case["id"])
         selected = {}
         for fault in FAULTS:
             ordered = sorted(
@@ -342,10 +391,21 @@ def prepare_aiops(root):
                 raise ValueError("insufficient holdout windows with all signals")
             for case_id in ordered[: AIOPS_COUNT // len(FAULTS)]:
                 (stage / "eligible" / case_id).rename(stage / "blind" / case_id)
+                if prefix:
+                    (stage / "eligible-prefixed" / case_id).rename(
+                        stage / "blind-prefixed" / case_id
+                    )
                 selected[case_id] = answers[case_id]
         answers = selected
         validate_aiops_blind(stage / "blind", AIOPS_COUNT)
         validate_aiops_blind(stage / "calibration", len(calibration))
+        if prefix:
+            validate_aiops_blind(
+                stage / "blind-prefixed", AIOPS_COUNT, prefix_seconds=PREFIX_SECONDS
+            )
+            validate_aiops_blind(
+                stage / "calibration-prefixed", len(calibration), prefix_seconds=PREFIX_SECONDS
+            )
         private_create(stage / "answers.json", answers)
         private_create(stage / "calibration-answers.json", calibration_answers)
         receipt = {
@@ -356,11 +416,16 @@ def prepare_aiops(root):
             "excluded_prior_sources": 0,
             "calibration_count": len(calibration),
             "excluded_missing_signals": missing_signals,
+            **(
+                {"prefix_seconds": PREFIX_SECONDS, "archive_dates": list(PREFIX_DAYS)}
+                if prefix
+                else {}
+            ),
             "answers_sha256": digest(stage / "answers.json"),
         }
         (stage / "answers.json").rename(private / "answers.json")
         (stage / "calibration-answers.json").rename(private / "calibration-answers.json")
-        for name in ("blind", "calibration"):
+        for name in published:
             (stage / name).rename(root / name)
         private_create(root / "receipt.json", receipt)
     return {"status": "AIOPS2025_PREPARED", "cases": AIOPS_COUNT, "calibration": len(calibration)}

@@ -86,7 +86,7 @@ def select_cases(
     rows: list[dict], key: bytes, excluded=(), *, count=20, dataset="RE2-OB", network_focus=False
 ) -> list[dict]:
     """Select non-legacy cases using a private key and fixed fault strata."""
-    if network_focus and (dataset != "RE2-TT" or count != 10):
+    if network_focus and (dataset != "RE2-TT" or count not in {10, 20}):
         raise ValueError("invalid network comparison cohort")
     if dataset == "RE2-OB":
         legacy = {r["case"] for r in _legacy_select_cases(rows)}
@@ -121,7 +121,9 @@ def select_cases(
     groups = {f: [r for r in pool if r["fault"] == f] for f in FAULTS}
     order = sorted(FAULTS, key=lambda f: _keyed_order(key, "fault", f))
     if network_focus:
-        quotas = {fault: 3 if fault in {"delay", "loss"} else 1 for fault in FAULTS}
+        quotas = {
+            fault: (3 if fault in {"delay", "loss"} else 1) * (count // 10) for fault in FAULTS
+        }
     else:
         minimum, surplus = divmod(count, len(FAULTS))
         extra = [fault for fault in order if len(groups[fault]) > minimum][:surplus]

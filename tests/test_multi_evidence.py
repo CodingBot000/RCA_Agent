@@ -9,6 +9,7 @@ from rca_agent.docker_integration import validate_bundle
 from rca_agent.graph import CaseContext
 from rca_agent.ipc_protocol import IPCError
 from rca_agent.multi_evidence import (
+    GUARDED_TAIL_SELECTION,
     TAIL_SELECTION,
     bound_claim_options,
     build_bundle,
@@ -248,3 +249,32 @@ def test_tail_selection_surfaces_rare_delays_with_sufficient_spans(tools):
             assert (
                 build_bundle(tools.case, ctx, 5, expanded=True, network_selection=True) == current
             )
+
+
+@pytest.mark.parametrize("incumbent_samples", [75, 300])
+def test_tail_guard_keeps_candidate_with_stronger_sustained_delay(tools, incumbent_samples):
+    ctx = build_fixture(tools)
+    samples = 300
+    period = [101_000_000] * samples + [110_000_000] * samples
+    incumbent_period = [101_000_000] * incumbent_samples + [110_000_000] * incumbent_samples
+    pq.write_table(
+        pa.table(
+            {
+                "startTime": incumbent_period + period,
+                "serviceName": ["worker"] * (incumbent_samples * 2) + ["idle"] * (samples * 2),
+                "duration": [100] * incumbent_samples
+                + [350] * incumbent_samples
+                + [100] * 588
+                + [1_000] * 12,
+            }
+        ),
+        tools.case / "traces.parquet",
+    )
+    current = build_bundle(tools.case, ctx, 5, expanded=True)
+    assert current["metrics"][-1]["service"] == "worker"
+    tail = build_bundle(tools.case, ctx, 5, expanded=True, network_selection=TAIL_SELECTION)
+    assert tail["metrics"][-1]["service"] == "idle"
+    assert (
+        build_bundle(tools.case, ctx, 5, expanded=True, network_selection=GUARDED_TAIL_SELECTION)
+        == current
+    )

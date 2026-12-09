@@ -18,6 +18,9 @@ MIN_LATENCY_RATIO = 1.3
 TAIL_SELECTION = "p99"
 GUARDED_TAIL_SELECTION = "p99-guarded"
 TAIL_SELECTIONS = (TAIL_SELECTION, GUARDED_TAIL_SELECTION)
+OPERATION_SELECTION = "operation-p90"
+NETWORK_SELECTIONS = (*TAIL_SELECTIONS, OPERATION_SELECTION)
+MAX_OPERATION_GROUPS = 4096
 
 
 class EvidenceViolation(ValueError):
@@ -75,14 +78,17 @@ def _network_metric_change(times, values, context, boundary):
     return _percentile_90(before), _percentile_90(after)
 
 
-def _trace_latency_signals(case, context, boundary, services, *, tail=False):
+def _trace_latency_signals(case, context, boundary, services, *, tail=False, by_operation=False):
     path = case / "traces.parquet"
     if path.is_symlink():
         raise ValueError("unsafe traces input")
     if not path.is_file():
         return {}
     dataset = ds.dataset(path, format="parquet")
-    if not {"serviceName", "startTime", "duration"} <= set(dataset.schema.names):
+    fields = ["serviceName", "startTime", "duration"]
+    if by_operation:
+        fields.append("operationName")
+    if not set(fields) <= set(dataset.schema.names):
         return {}
     if not pa.types.is_integer(dataset.schema.field("duration").type):
         return {}
@@ -91,7 +97,7 @@ def _trace_latency_signals(case, context, boundary, services, *, tail=False):
     duration = ds.field("duration")
     time = ds.field("startTime")
     scanner = dataset.scanner(
-        columns=["serviceName", "startTime", "duration"],
+        columns=fields,
         filter=(
             (time >= context.start * scale)
             & (time < context.end * scale)
@@ -101,22 +107,34 @@ def _trace_latency_signals(case, context, boundary, services, *, tail=False):
         batch_size=8192,
     )
     counts = defaultdict(Counter)
+    groups_seen = set()
     # Aggregate duration into fixed 10% buckets so storage is independent of span count.
     for batch in scanner.to_batches():
-        table = pa.table(
-            {
-                "service": batch["serviceName"],
-                "after": pc.greater_equal(batch["startTime"], boundary * scale),
-                "bucket": pc.cast(pc.floor(pc.divide(pc.ln(batch["duration"]), step)), pa.int16()),
-            }
-        )
-        groups = table.group_by(["service", "after", "bucket"]).aggregate([("bucket", "count")])
-        for item in groups.to_pylist():
-            counts[item["service"], item["after"]][item["bucket"]] += item["bucket_count"]
+        columns = {
+            "service": batch["serviceName"],
+            "after": pc.greater_equal(batch["startTime"], boundary * scale),
+            "bucket": pc.cast(pc.floor(pc.divide(pc.ln(batch["duration"]), step)), pa.int16()),
+        }
+        keys = ["service", "after", "bucket"]
+        if by_operation:
+            columns["operation"] = batch["operationName"]
+            keys.append("operation")
+        grouped = pa.table(columns).group_by(keys).aggregate([("bucket", "count")])
+        for item in grouped.to_pylist():
+            operation = item.get("operation")
+            if by_operation and not operation:
+                continue
+            key = (item["service"], operation)
+            if by_operation:
+                groups_seen.add(key)
+                if len(groups_seen) > MAX_OPERATION_GROUPS:
+                    return {}
+            counts[key, item["after"]][item["bucket"]] += item["bucket_count"]
 
     def tail_bucket(histogram, percentile):
         total = sum(histogram.values())
-        if total < (200 if percentile == 99 else 20):
+        minimum = 50 if by_operation else (200 if percentile == 99 else 20)
+        if total < minimum:
             return None
         index = (percentile * (total - 1)) // 100
         for bucket, count in sorted(histogram.items()):
@@ -126,8 +144,10 @@ def _trace_latency_signals(case, context, boundary, services, *, tail=False):
         raise ValueError("invalid trace histogram")
 
     signals = {}
-    for service in services:
-        earlier, later = counts[service, False], counts[service, True]
+    pairs = groups_seen if by_operation else ((service, None) for service in services)
+    for service, operation in pairs:
+        key = (service, operation)
+        earlier, later = counts[key, False], counts[key, True]
         p90_before, p90_after = tail_bucket(earlier, 90), tail_bucket(later, 90)
         if p90_before is None or p90_after is None:
             continue
@@ -140,22 +160,35 @@ def _trace_latency_signals(case, context, boundary, services, *, tail=False):
                 if before is None or after is None
                 else (1.1 ** (after - before), 1.1**after - 1.1**before)
             )
-        signals[service] = ratio, score, p90
+        if not by_operation or p90 > signals.get(service, (0, 0, 0))[2]:
+            signals[service] = ratio, score, p90
     return signals
 
 
 def _network_shortlist(
-    case, context, boundary, groups, chosen, times, table, *, tail=False, guard=False
+    case,
+    context,
+    boundary,
+    groups,
+    chosen,
+    times,
+    table,
+    *,
+    tail=False,
+    guard=False,
+    by_operation=False,
 ):
     if len(chosen) < 2 or len(groups) <= len(chosen):
         return chosen
-    trace = _trace_latency_signals(case, context, boundary, groups, tail=tail)
+    trace = _trace_latency_signals(
+        case, context, boundary, groups, tail=tail, by_operation=by_operation
+    )
     signals = []
     for service in groups:
         error = service + "_error"
         latency = service + "_latency-90"
         corroborated = False
-        if error in table.column_names:
+        if not by_operation and error in table.column_names:
             before, after = _network_metric_change(
                 times, table[error].to_pylist(), context, boundary
             )
@@ -237,6 +270,7 @@ def _select_metrics(case, context, limit, width, *, network_selection=False):
             table,
             tail=network_selection in TAIL_SELECTIONS,
             guard=network_selection == GUARDED_TAIL_SELECTION,
+            by_operation=network_selection == OPERATION_SELECTION,
         )
     return list(chosen.values())
 
@@ -314,7 +348,7 @@ def _group_rows(groups, rows):
 
 def build_bundle(case, context, max_records, *, expanded=False, network_selection=False):
     limit = min(max_records, MAX_CANDIDATES)
-    if type(network_selection) is not bool and network_selection not in TAIL_SELECTIONS:
+    if type(network_selection) is not bool and network_selection not in NETWORK_SELECTIONS:
         raise ValueError("invalid service candidate selection")
     if network_selection and not expanded:
         raise ValueError("network selection requires expanded metrics")

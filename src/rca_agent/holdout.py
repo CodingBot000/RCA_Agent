@@ -24,6 +24,7 @@ BOUND_HOLDOUT = Path("phase1-data/re2-tt-bound-holdout-v1")
 NETWORK_HOLDOUT = Path("phase1-data/re2-tt-network-holdout-v1")
 TAIL_HOLDOUT = Path("phase1-data/re2-tt-tail-holdout-v1")
 GUARDED_HOLDOUT = Path("phase1-data/re2-tt-guarded-tail-holdout-v1")
+OPERATION_HOLDOUT = Path("phase1-data/re2-tt-operation-holdout-v1")
 
 
 def prepare_holdout(
@@ -35,6 +36,7 @@ def prepare_holdout(
     network_focus=False,
     tail_focus=False,
     guarded_focus=False,
+    operation_focus=False,
 ):
     if (
         sum(
@@ -45,6 +47,7 @@ def prepare_holdout(
                 network_focus,
                 tail_focus,
                 guarded_focus,
+                operation_focus,
             )
         )
         > 1
@@ -65,6 +68,9 @@ def prepare_holdout(
     if guarded_focus:
         count, dataset, relative = 20, "RE2-TT", GUARDED_HOLDOUT
         network_focus = True
+    if operation_focus:
+        count, dataset, relative = 10, "RE2-TT", OPERATION_HOLDOUT
+        network_focus = "remaining-network"
     destination = root / relative
     if destination.exists() or destination.is_symlink():
         raise ValueError("holdout already exists")
@@ -105,19 +111,26 @@ def prepare_holdout(
         previous_tt = {row["source_case"] for row in previous_mapping}
         if len(previous_tt) != 10 or any(not case.startswith("re2tt_") for case in previous_tt):
             raise ValueError("previous Train Ticket provenance unavailable")
-        if tail_focus or guarded_focus:
+        if tail_focus or guarded_focus or operation_focus:
             network_mapping, _ = validate_private_sample(
                 root / NETWORK_HOLDOUT / "private", count=10, dataset="RE2-TT", network_focus=True
             )
             previous_tt.update(row["source_case"] for row in network_mapping)
             if len(previous_tt) != 20:
                 raise ValueError("earlier Train Ticket cohorts overlap")
-        if guarded_focus:
+        if guarded_focus or operation_focus:
             tail_mapping, _ = validate_private_sample(
                 root / TAIL_HOLDOUT / "private", count=10, dataset="RE2-TT", network_focus=True
             )
             previous_tt.update(row["source_case"] for row in tail_mapping)
             if len(previous_tt) != 30:
+                raise ValueError("earlier Train Ticket cohorts overlap")
+        if operation_focus:
+            guarded_mapping, _ = validate_private_sample(
+                root / GUARDED_HOLDOUT / "private", count=20, dataset="RE2-TT", network_focus=True
+            )
+            previous_tt.update(row["source_case"] for row in guarded_mapping)
+            if len(previous_tt) != 50:
                 raise ValueError("earlier Train Ticket cohorts overlap")
         excluded.update(previous_tt)
     if not all(valid_source_case(case) for case in excluded):
@@ -163,6 +176,7 @@ def prepare_holdout(
                 "case_count": len(mapping),
                 "excluded_prior_sources": len(excluded),
                 "overlaps": 0,
+                **({"operation_focus": True} if operation_focus else {}),
                 **(
                     {"network_focus": True, "excluded_train_ticket_sources": len(previous_tt)}
                     if network_focus
@@ -184,6 +198,7 @@ if __name__ == "__main__":
     parser.add_argument("--network-focus", action="store_true")
     parser.add_argument("--tail-focus", action="store_true")
     parser.add_argument("--guarded-focus", action="store_true")
+    parser.add_argument("--operation-focus", action="store_true")
     args = parser.parse_args()
     try:
         print(
@@ -196,6 +211,7 @@ if __name__ == "__main__":
                     network_focus=args.network_focus,
                     tail_focus=args.tail_focus,
                     guarded_focus=args.guarded_focus,
+                    operation_focus=args.operation_focus,
                 ),
                 sort_keys=True,
             )
